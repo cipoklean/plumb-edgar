@@ -1,0 +1,80 @@
+version: '1'
+kind: miner
+slug: plumbline-edgar
+protocol: generic
+name: Plumbline Edgar — verified SEC EDGAR filing monitor
+description: 'Deterministic regulatory-filing intelligence read directly from SEC EDGAR ground truth
+  with a SHA-256 evidence hash on every answer: entity-to-CIK resolution across the SEC company
+  directory with canonical alias handling, natural-language period parsing (rolling windows, calendar
+  years, quarters, months, explicit ranges, single dates) with amendment-aware form filters, and full
+  submissions-history traversal including archive files — returning exact filing counts, canonical
+  Archives document URLs, and per-filing metadata, never a fabricated zero for unknown entities.'
+base_url: https://hermes-node.tail007e79.ts.net/edgar
+docs:
+  repository: https://github.com/cipoklean/plumb-edgar
+rate_limit_per_sec: 5
+cache_ttl_sec: 0
+circuit_threshold: 5
+circuit_cooldown_seconds: 30
+endpoints:
+- path: /v1/filings
+  external_path: /v1/filings
+  method: GET
+  description: List an SEC registrant's EDGAR filings inside a natural-language period with an
+    optional form filter. Resolves company names, tickers, and CIKs to the authoritative SEC
+    submissions feed (including archive files for deep history), deduplicates by accession number,
+    and returns exact filing_count plus filings/urls/filing_details aligned newest-first.
+  intents:
+  - REGULATORY_FILING_MONITOR_GENERAL
+  params:
+    query:
+      required:
+      - name: entity
+        type: string
+        intents:
+        - '*'
+        description: SEC registrant to look up — company name, ticker, or CIK (e.g. 'Apple Inc.',
+          'AAPL', 'TSMC', 'CIK 0000320193'). Trailing form mentions are accepted ('Apple 10-Q').
+      - name: period
+        type: string
+        intents:
+        - '*'
+        description: 'Filing window plus optional form filter, e.g. ''10-Q in 2025'', ''2025'',
+          ''Q3 2025'', ''last 6 months'', ''2025-01-01 to 2025-12-31'', ''ytd''. Forms: 10-K, 10-Q,
+          8-K, 20-F, 6-K, DEF 14A, S-1, S-3, 13F-HR, SC 13D, SC 13G, Form 4 (and /A amendments).'
+      optional:
+      - name: limit
+        type: integer
+        intents:
+        - '*'
+        description: Maximum number of filings returned in the filings/urls arrays (default 50,
+          hard cap 200). filing_count always reports the exact total.
+errors:
+  message_path: error
+  status_path: signal_status
+  success_values:
+  - ok
+semantics:
+  signal_mapping:
+    label_field: answer
+    confidence_field: confidence
+    reason_field: reason
+  supported_intents:
+  - REGULATORY_FILING_MONITOR_GENERAL
+intent_mapping:
+  REGULATORY_FILING_MONITOR_GENERAL:
+    endpoint: /v1/filings
+    input:
+      entity:
+        from: entity
+      period:
+        from: period
+    output:
+      entity:
+        path: entity
+      filing_count:
+        path: filing_count
+      filings:
+        path: filings
+      urls:
+        path: urls
