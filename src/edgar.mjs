@@ -9,7 +9,7 @@
 import { createHash } from "node:crypto";
 
 export const SEC_UA =
-  process.env.SEC_USER_AGENT || "PlumblineEdgar/0.1.0 (aghaziedavid@gmail.com)";
+  process.env.SEC_USER_AGENT || "PlumblineEdgar/0.1.1 (aghaziedavid@gmail.com)";
 
 const COMPANY_TICKERS_URL = "https://www.sec.gov/files/company_tickers.json";
 const SUBMISSIONS_URL = (cik10) => `https://data.sec.gov/submissions/CIK${cik10}.json`;
@@ -27,6 +27,15 @@ const ARCHIVE_DOC_URL = (cik10, accession, primaryDocument) => {
 
 function httpError(status, message, extra = {}) {
   return Object.assign(new Error(message), { http: status, status: extra.status || "error", ...extra });
+}
+
+// One deadline covers the entire lookupFilings call — entity resolution,
+// submissions fetch, and every overlapping archive file — so retries and
+// archive traversal can never stretch a request toward the 90s range.
+export const DEADLINE_MS = 25_000;
+
+function deadlineError() {
+  return httpError(504, `SEC EDGAR request deadline exceeded (${DEADLINE_MS}ms)`, { status: "unavailable" });
 }
 
 // ---------------------------------------------------------------------------
@@ -74,10 +83,13 @@ function cacheSet(url, data, ttlMs) {
   cache.set(url, { ts: Date.now(), ttlMs, data });
 }
 
-async function fetchOnce(url) {
+async function fetchOnce(url, deadlineAt) {
+  if (deadlineAt && Date.now() >= deadlineAt) throw deadlineError();
   await throttle();
+  const remaining = deadlineAt ? deadlineAt - Date.now() : DEADLINE_MS;
+  if (remaining <= 0) throw deadlineError();
   const ctrl = new AbortController();
-  const t = setTimeout(() => ctrl.abort(), 25000);
+  const t = setTimeout(() => ctrl.abort(), Math.min(25000, Math.max(250, remaining)));
   try {
     const res = await fetch(url, {
       signal: ctrl.signal,
@@ -100,21 +112,24 @@ async function fetchOnce(url) {
   }
 }
 
-async function fetchJson(url, ttlMs) {
+async function fetchJson(url, ttlMs, deadlineAt) {
   const hit = cacheGet(url);
   if (hit) return hit;
+  if (deadlineAt && Date.now() >= deadlineAt) throw deadlineError();
 
   let p = inflight.get(url);
   if (!p) {
     p = (async () => {
       let lastErr = null;
       for (let attempt = 0; attempt < 3; attempt++) {
+        if (deadlineAt && Date.now() >= deadlineAt) throw deadlineError();
         try {
-          const data = await fetchOnce(url);
+          const data = await fetchOnce(url, deadlineAt);
           cacheSet(url, data, ttlMs);
           return data;
         } catch (e) {
           lastErr = e;
+          if (e?.http === 504) throw e; // deadline expiry is final, never retried
           const retryable = e.retryable || e.name === "AbortError" || e.name === "TypeError" || e.code === "ECONNRESET";
           if (!retryable || attempt === 2) break;
           const backoff = e.retryAfterMs && e.retryAfterMs > 0 ? e.retryAfterMs : 500 * 2 ** attempt;
@@ -126,6 +141,7 @@ async function fetchJson(url, ttlMs) {
     inflight.set(url, p);
   }
   const data = await p;
+  if (deadlineAt && Date.now() > deadlineAt) throw deadlineError();
   return { data, cacheAgeSec: 0 };
 }
 
@@ -185,8 +201,8 @@ function titleVariants(entity) {
 
 // fetchJson already coalesces concurrent calls and honors the 6h TTL, so no
 // extra memoization is needed here (a promise cache would pin stale data).
-async function getCompanyTickers() {
-  const { data } = await fetchJson(COMPANY_TICKERS_URL, TICKERS_TTL_MS);
+async function getCompanyTickers(deadlineAt) {
+  const { data } = await fetchJson(COMPANY_TICKERS_URL, TICKERS_TTL_MS, deadlineAt);
   return Object.values(data || {});
 }
 
@@ -197,7 +213,7 @@ async function getCompanyTickers() {
  * mentions stripped from the entity string. Throws http 400 status
  * "unresolved" when the entity cannot be uniquely resolved.
  */
-export async function resolveEntity(entityRaw) {
+export async function resolveEntity(entityRaw, { deadlineAt } = {}) {
   let entity = String(entityRaw ?? "").trim();
   if (!entity) throw httpError(400, "missing entity", { status: "unresolved" });
 
@@ -215,21 +231,21 @@ export async function resolveEntity(entityRaw) {
   const cikDirect = entity.match(/^cik[:\s#-]*0*(\d{1,10})$/i) || (/^\d{10}$/.test(entity) ? [null, entity] : null);
   if (cikDirect) {
     const cik10 = String(cikDirect[1]).padStart(10, "0");
-    const sub = await fetchSubmissions(cik10);
+    const sub = await fetchSubmissions(cik10, deadlineAt);
     return { cik10, name: sub.name || `CIK ${cik10}`, tickers: sub.tickers || [], forms };
   }
 
   // Canonical alias table (covers former names & multi-ticker issuers).
   const aliasHit = CIK_ALIASES[normKey(entity)];
   if (aliasHit) {
-    const sub = await fetchSubmissions(aliasHit);
+    const sub = await fetchSubmissions(aliasHit, deadlineAt);
     return { cik10: aliasHit, name: sub.name || `CIK ${aliasHit}`, tickers: sub.tickers || [], forms };
   }
 
   // company_tickers.json matching in two tiers: exact normalized-title or
   // ticker hits outrank prefix matches, so "Apple Inc." resolves to AAPL and
   // never gets diluted by "Apple Hospitality REIT, Inc.".
-  const rows = await getCompanyTickers();
+  const rows = await getCompanyTickers(deadlineAt);
   const upper = entity.toUpperCase();
   const variants = titleVariants(entity);
   const exact = new Map();
@@ -258,7 +274,7 @@ export async function resolveEntity(entityRaw) {
 
   if (candidates.length === 1) {
     const cik10 = String(candidates[0].cik_str).padStart(10, "0");
-    const sub = await fetchSubmissions(cik10);
+    const sub = await fetchSubmissions(cik10, deadlineAt);
     return { cik10, name: sub.name || candidates[0].title || `CIK ${cik10}`, tickers: sub.tickers || [], forms };
   }
   if (candidates.length > 1) {
@@ -277,8 +293,8 @@ export async function resolveEntity(entityRaw) {
   });
 }
 
-async function fetchSubmissions(cik10) {
-  const { data, cacheAgeSec } = await fetchJson(SUBMISSIONS_URL(cik10), SUBMISSIONS_TTL_MS);
+async function fetchSubmissions(cik10, deadlineAt) {
+  const { data, cacheAgeSec } = await fetchJson(SUBMISSIONS_URL(cik10), SUBMISSIONS_TTL_MS, deadlineAt);
   return {
     raw: data,
     name: data?.name || null,
@@ -292,13 +308,26 @@ async function fetchSubmissions(cik10) {
 // parsePeriod — natural-language window + form filter -> [startDate, endDate].
 // ---------------------------------------------------------------------------
 
-// Form tokens, longest/most-specific first so "10-K/A" wins over "10-K".
+// Form tokens, longest/most-specific first so "10-K/A" wins over "10-K" and
+// "144" wins over "4". Explicit "Form <X>" mentions are extracted separately
+// (FORM_WORD_RE) before this pass runs on the remainder.
 export const FORM_TOKENS = [
-  "DEF 14A", "SC 13D", "SC 13G", "13F-HR", "Form 4",
-  "10-K/A", "10-Q/A", "8-K/A", "20-F/A",
-  "S-1", "S-3", "10-K", "10-Q", "8-K", "20-F", "6-K",
+  "DEF 14A/A", "PRE 14A/A", "SC 13D/A", "SC 13G/A", "13F-HR/A", "Form 4/A", "Form 4",
+  "DEF 14A", "PRE 14A", "SC 13D", "SC 13G", "13F-HR",
+  "10-K/A", "10-Q/A", "8-K/A", "20-F/A", "6-K/A",
+  "S-1/A", "S-3/A", "S-4/A", "F-1/A", "11-K/A",
+  "424B2/A", "144/A", "SD/A", "ARS/A", "4/A", "3/A", "5/A",
+  "10-K", "10-Q", "8-K", "20-F", "6-K",
+  "S-1", "S-3", "S-4", "F-1", "11-K", "SD", "ARS", "424B2",
+  "144", "4", "3", "5", "D",
 ];
 const FORM_RE = new RegExp(`\\b(${FORM_TOKENS.map((f) => f.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})\\b`, "gi");
+
+// Explicit "Form <X>" mentions are authoritative: the caller named a form, so
+// <X> is ALWAYS captured (uppercased) — never silently dropped to broaden the
+// result. The optional trailing word covers SEC's two-word forms
+// ("Form DEF 14A", "Form SC 13D", "Form PRE 14A").
+const FORM_WORD_RE = /\bform\s+([A-Za-z0-9][A-Za-z0-9./-]{0,12}(?:\s+(?:14A|13D|13G))?)/gi;
 
 const MONTH_INDEX = {
   january: 1, jan: 1, february: 2, feb: 2, march: 3, mar: 3,
@@ -308,8 +337,9 @@ const MONTH_INDEX = {
 };
 const MONTH_RE = Object.keys(MONTH_INDEX).join("|");
 
-// SEC "form" field aliases: a "Form 4" filter matches filing form "4".
-const FORM_ALIASES = { "FORM 4": "4" };
+// SEC "form" field aliases: a "Form 4"/"Form 4/A" filter matches filing forms
+// "4"/"4/A" (and vice versa through formMatches' base//A rule).
+const FORM_ALIASES = { "FORM 4": "4", "FORM 4/A": "4/A" };
 
 export function canonicalForm(raw) {
   const f = String(raw || "").trim().replace(/\s+/g, " ");
@@ -389,13 +419,17 @@ export function parsePeriod(periodRaw, nowDate = new Date()) {
   const raw = String(periodRaw ?? "").trim();
   if (!raw) throw badPeriod(periodRaw, "empty period");
 
-  // 1) Extract form filters wherever they appear.
+  // 1) Extract form filters wherever they appear. Explicit "Form <X>" mentions
+  //    go first (authoritative — always captured), then bare form tokens.
   const forms = [];
-  const remainder = raw.replace(FORM_RE, (m) => {
+  let remainder = raw.replace(FORM_WORD_RE, (m, tok) => {
+    forms.push(canonicalForm(tok));
+    return " ";
+  });
+  remainder = remainder.replace(FORM_RE, (m) => {
     forms.push(canonicalForm(m));
     return " ";
   });
-  // canonicalForm("Form 4") returns "Form 4"; keep SEC filing form for matching.
   const formFilter = [...new Set(forms)];
 
   // 2) Strip filler words left around the removed forms ("10-Q filings in
@@ -413,99 +447,125 @@ export function parsePeriod(periodRaw, nowDate = new Date()) {
   if (!today) throw badPeriod(raw, "invalid reference date");
   let startDate = null;
   let endDate = today;
+  let fiscalYear = null;
 
+  const isoShapedCount = (s.match(/\b\d{4}-\d{2}-\d{2}\b/g) || []).length;
   const dates = [...s.matchAll(ISO_DATE_RE)].map((m) => toISO(+m[1], +m[2], +m[3])).filter(Boolean);
-  // An ISO-shaped token that failed calendar validation (e.g. 2025-02-30) is a
-  // bad date, not a "YYYY-MM" month — refuse rather than silently truncating.
-  if (/\b\d{4}-\d{2}-\d{2}\b/.test(s) && dates.length === 0) {
+  // Every ISO-shaped token must be a real calendar date — one invalid date
+  // (2025-02-30) or a mix of valid+invalid refuses the whole period rather
+  // than silently rolling over or truncating to a different window.
+  if (isoShapedCount !== dates.length) {
     throw badPeriod(raw, "invalid calendar date");
   }
 
-  // Explicit two-date ranges: "A to B", "A..B", "A through B", "from A to B".
-  const rangeM = s.match(/(\d{4}-\d{2}-\d{2})\s*(?:\.\.|to|through|until|till|–|—)\s*(\d{4}-\d{2}-\d{2})/i);
+  // Explicit two-date ranges are matched before any single-month/year or
+  // rolling-window grammar: "A to B", "A..B", "A through B", "A and B"
+  // (from "between A and B"), "A - B", "from A to B".
+  const rangeM = s.match(
+    /(\d{4}-\d{2}-\d{2})\s*(?:\.\.|to|through|until|till|and|–|—|-)\s*(\d{4}-\d{2}-\d{2})/i
+  );
   if (rangeM) {
     startDate = parseISODate(rangeM[1]);
     endDate = parseISODate(rangeM[2]);
     if (!startDate || !endDate) throw badPeriod(raw, "invalid range endpoint");
   } else if (/\bsince\s+\d{4}-\d{2}-\d{2}/i.test(s)) {
     startDate = parseISODate(s.match(/\d{4}-\d{2}-\d{2}/)[0]);
+    if (!startDate) throw badPeriod(raw, "invalid 'since' date");
     endDate = today;
   } else if (/\bafter\s+\d{4}-\d{2}-\d{2}/i.test(s)) {
     const d = parseISODate(s.match(/\d{4}-\d{2}-\d{2}/)[0]);
     if (!d) throw badPeriod(raw, "invalid 'after' date");
     startDate = addDaysISO(d, 1); // "after X" excludes X itself
     endDate = today;
-  } else if (dates.length === 1 && !/[a-z]/i.test(s.replace(dates[0], ""))) {
-    // Single bare ISO date (nothing but the date left in the string).
-    startDate = endDate = dates[0];
   } else {
-    // Quarter: "Q3 2025" / "2025 Q4" / "Q3 of 2025"
-    let qm = s.match(/\bq([1-4])\s*(?:of\s+)?(19|20)(\d{2})\b/i);
-    if (qm) {
-      const q = Number(qm[1]);
-      const y = Number(`${qm[2]}${qm[3]}`);
-      const mStart = (q - 1) * 3 + 1;
-      startDate = toISO(y, mStart, 1);
-      endDate = toISO(y, mStart + 2, daysInMonth(y, mStart + 2));
-    } else if ((qm = s.match(/\b(19|20)(\d{2})\s*q([1-4])\b/i))) {
-      const q = Number(qm[3]);
-      const y = Number(`${qm[1]}${qm[2]}`);
-      const mStart = (q - 1) * 3 + 1;
-      startDate = toISO(y, mStart, 1);
-      endDate = toISO(y, mStart + 2, daysInMonth(y, mStart + 2));
-    }
-    let m;
-    if (!startDate) {
-      // Month + year: "November 2026", "Oct 2025", "2026-11".
-      m = s.match(new RegExp(`\\b(${MONTH_RE})\\.?\\s+(19|20)(\\d{2})\\b`, "i")) ||
-          s.match(new RegExp(`\\b(19|20)(\\d{2})[-\\s](${MONTH_RE})\\b`, "i")) ||
-          s.match(MONTH_YEAR_RE);
-      if (m && m[3] !== undefined && MONTH_INDEX[m[1].toLowerCase()] !== undefined) {
-        // "Month YYYY" order
-        const mo = MONTH_INDEX[m[1].toLowerCase()];
-        const y = Number(`${m[2]}${m[3]}`);
-        startDate = toISO(y, mo, 1);
-        endDate = toISO(y, mo, daysInMonth(y, mo));
-      } else if (m && MONTH_INDEX[m[3]?.toLowerCase?.()] !== undefined) {
-        // "YYYY Month" order
-        const y = Number(`${m[1]}${m[2]}`);
-        const mo = MONTH_INDEX[m[3].toLowerCase()];
-        startDate = toISO(y, mo, 1);
-        endDate = toISO(y, mo, daysInMonth(y, mo));
-      } else if (m && /^\d{4}-\d{2}$/.test(m[0])) {
-        // "YYYY-MM" compact month-year (checked before bare year).
-        const [y, mo] = m[0].split("-").map(Number);
-        startDate = toISO(y, mo, 1);
-        endDate = toISO(y, mo, daysInMonth(y, mo));
+    // Fiscal year: "FY 2025" / "fiscal year 2025". The exact filing-date
+    // window depends on the issuer's own fiscalYearEnd, resolved later in
+    // lookupFilings — never silently substituted with calendar year.
+    const fyM = s.match(/\b(?:fy|fiscal\s+year)\s*(\d{4})\b/i);
+    if (fyM) {
+      fiscalYear = Number(fyM[1]);
+    } else if (dates.length >= 2) {
+      // Two valid dates with no recognized connector — refuse rather than
+      // letting the month/year grammar silently pick one of them.
+      throw badPeriod(raw, "multiple dates without a range connector ('to', 'through', '..', 'and')");
+    } else if (dates.length === 1 && !/[a-z]/i.test(s.replace(dates[0], ""))) {
+      // Single bare ISO date (nothing but the date left in the string).
+      startDate = endDate = dates[0];
+    } else {
+      // Quarter: "Q3 2025" / "2025 Q4" / "Q3 of 2025"
+      let qm = s.match(/\bq([1-4])\s*(?:of\s+)?(19|20)(\d{2})\b/i);
+      if (qm) {
+        const q = Number(qm[1]);
+        const y = Number(`${qm[2]}${qm[3]}`);
+        const mStart = (q - 1) * 3 + 1;
+        startDate = toISO(y, mStart, 1);
+        endDate = toISO(y, mStart + 2, daysInMonth(y, mStart + 2));
+      } else if ((qm = s.match(/\b(19|20)(\d{2})\s*q([1-4])\b/i))) {
+        const q = Number(qm[3]);
+        const y = Number(`${qm[1]}${qm[2]}`);
+        const mStart = (q - 1) * 3 + 1;
+        startDate = toISO(y, mStart, 1);
+        endDate = toISO(y, mStart + 2, daysInMonth(y, mStart + 2));
       }
-    }
-    if (!startDate) {
-      // Calendar year: "2025", "FY 2025", "calendar year 2025".
-      m = s.match(/^(?:(?:calendar\s+year|fy|cy|in|during|for|the|of)\s*)*(19|20)(\d{2})\s*$/i);
-      if (m) {
-        const y = Number(`${m[1]}${m[2]}`);
-        startDate = toISO(y, 1, 1);
-        endDate = toISO(y, 12, 31);
+      let m;
+      if (!startDate) {
+        // Month + year: "November 2026", "Oct 2025", "2026-11".
+        m = s.match(new RegExp(`\\b(${MONTH_RE})\\.?\\s+(19|20)(\\d{2})\\b`, "i")) ||
+            s.match(new RegExp(`\\b(19|20)(\\d{2})[-\\s](${MONTH_RE})\\b`, "i")) ||
+            s.match(MONTH_YEAR_RE);
+        if (m && m[3] !== undefined && MONTH_INDEX[m[1].toLowerCase()] !== undefined) {
+          // "Month YYYY" order
+          const mo = MONTH_INDEX[m[1].toLowerCase()];
+          const y = Number(`${m[2]}${m[3]}`);
+          startDate = toISO(y, mo, 1);
+          endDate = toISO(y, mo, daysInMonth(y, mo));
+        } else if (m && MONTH_INDEX[m[3]?.toLowerCase?.()] !== undefined) {
+          // "YYYY Month" order
+          const y = Number(`${m[1]}${m[2]}`);
+          const mo = MONTH_INDEX[m[3].toLowerCase()];
+          startDate = toISO(y, mo, 1);
+          endDate = toISO(y, mo, daysInMonth(y, mo));
+        } else if (m && /^\d{4}-\d{2}$/.test(m[0])) {
+          // "YYYY-MM" compact month-year (checked before bare year).
+          const [y, mo] = m[0].split("-").map(Number);
+          startDate = toISO(y, mo, 1);
+          endDate = toISO(y, mo, daysInMonth(y, mo));
+        }
       }
-    }
-    if (!startDate) {
-      // Rolling windows: "last/past N days|weeks|months|years", "ytd".
-      m = s.match(/\b(?:last|past)\s+(\d+|a|an|one)\s+(day|days|week|weeks|month|months|year|years)\b/i);
-      if (m) {
-        const n = /^(\d+)$/.test(m[1]) ? Number(m[1]) : 1;
-        const unit = m[2].toLowerCase().replace(/s$/, "");
-        if (unit === "day") startDate = addDaysISO(today, -n);
-        else if (unit === "week") startDate = addDaysISO(today, -7 * n);
-        else if (unit === "month") startDate = subMonthsISO(today, n);
-        else startDate = subYearsISO(today, n);
-      } else if (/\b(?:ytd|year[-\s]to[-\s]date)\b/i.test(s)) {
-        const y = Number(today.slice(0, 4));
-        startDate = toISO(y, 1, 1);
+      if (!startDate) {
+        // Calendar year: "2025", "calendar year 2025" ("FY 2025" is handled
+        // above as a fiscal-year request, never a calendar year).
+        m = s.match(/^(?:(?:calendar\s+year|cy|in|during|for|the|of)\s*)*(19|20)(\d{2})\s*$/i);
+        if (m) {
+          const y = Number(`${m[1]}${m[2]}`);
+          startDate = toISO(y, 1, 1);
+          endDate = toISO(y, 12, 31);
+        }
+      }
+      if (!startDate) {
+        // Rolling windows: "last/past N days|weeks|months|years", "ytd".
+        m = s.match(/\b(?:last|past)\s+(\d+|a|an|one)\s+(day|days|week|weeks|month|months|year|years)\b/i);
+        if (m) {
+          const n = /^(\d+)$/.test(m[1]) ? Number(m[1]) : 1;
+          const unit = m[2].toLowerCase().replace(/s$/, "");
+          if (unit === "day") startDate = addDaysISO(today, -n);
+          else if (unit === "week") startDate = addDaysISO(today, -7 * n);
+          else if (unit === "month") startDate = subMonthsISO(today, n);
+          else startDate = subYearsISO(today, n);
+        } else if (/\b(?:ytd|year[-\s]to[-\s]date)\b/i.test(s)) {
+          const y = Number(today.slice(0, 4));
+          startDate = toISO(y, 1, 1);
+        }
       }
     }
   }
 
   if (!startDate || !endDate) {
+    if (fiscalYear != null) {
+      // Fiscal-year window is resolved in lookupFilings from the issuer's
+      // submissions.fiscalYearEnd — dates stay null here on purpose.
+      return { startDate: null, endDate: null, forms: formFilter, fiscalYear };
+    }
     throw badPeriod(raw, "expected a date window (e.g. '2025', 'Q3 2025', 'last 6 months', '2025-01-01 to 2025-12-31')");
   }
   if (startDate > endDate) throw badPeriod(raw, `start ${startDate} is after end ${endDate}`);
@@ -531,6 +591,55 @@ export function filingsFromRecent(recent) {
     if (o.accessionNumber) out.push(o);
   }
   return out;
+}
+
+/**
+ * SEC archive files (CIK{cik10}-submissions-NNN.json) store the columnar
+ * filing arrays at the TOP LEVEL (arch.accessionNumber, arch.filingDate,
+ * arch.form, ...) — unlike the main submissions file, they are NOT nested
+ * under filings.recent. Accept both shapes, but require non-empty parallel
+ * arrays: a malformed or empty archive must never degrade into a silent
+ * partial count or a fake verified_zero. Throws http 502 "unavailable".
+ */
+export function rowsFromArchiveJson(arch, archiveName = "archive") {
+  const col = arch?.filings?.recent ?? arch;
+  const valid =
+    col &&
+    typeof col === "object" &&
+    Array.isArray(col.accessionNumber) &&
+    Array.isArray(col.filingDate) &&
+    Array.isArray(col.form) &&
+    col.accessionNumber.length > 0;
+  if (!valid) {
+    throw httpError(502, `SEC archive ${archiveName} is missing non-empty columnar filing arrays`, {
+      status: "unavailable",
+    });
+  }
+  return filingsFromRecent(col);
+}
+
+/**
+ * Resolve an SEC fiscalYearEnd ("MMDD", e.g. Apple "0927", Microsoft "0630",
+ * Alphabet "1231") into the exact filing-date window for fiscal year `fy`:
+ * end = the FY-end date clamped to the last valid day of the month, start =
+ * the day after the prior FY-end date. Returns null when fiscalYearEnd is
+ * missing or malformed — callers must fail honestly, never substitute the
+ * calendar year.
+ */
+export function fiscalYearWindow(fy, fiscalYearEndRaw) {
+  const s = String(fiscalYearEndRaw || "").trim();
+  const m = s.match(/^(\d{2})(\d{2})$/);
+  if (!m) return null;
+  const mm = Number(m[1]);
+  const dd = Number(m[2]);
+  const y = Number(fy);
+  if (mm < 1 || mm > 12 || dd < 1 || dd > 31) return null;
+  if (!Number.isInteger(y) || y < 1900 || y > 2200) return null;
+  const endDate = toISO(y, mm, Math.min(dd, daysInMonth(y, mm)));
+  const prevEnd = toISO(y - 1, mm, Math.min(dd, daysInMonth(y - 1, mm)));
+  const startDate = prevEnd ? addDaysISO(prevEnd, 1) : null;
+  if (!endDate || !startDate) return null;
+  return { startDate, endDate, fiscalYearEnd: s };
 }
 
 /**
@@ -588,36 +697,90 @@ export function buildFilingViews(cik10, matched, limit = 50) {
 
 export async function lookupFilings(entityRaw, periodRaw, { limit = 50 } = {}) {
   const asOf = new Date().toISOString();
+  const deadlineAt = Date.now() + DEADLINE_MS;
   const period = parsePeriod(periodRaw);
-  const { cik10, name, tickers, forms: entityForms } = await resolveEntity(entityRaw);
+  const { cik10, name, tickers, forms: entityForms } = await resolveEntity(entityRaw, { deadlineAt });
   const forms = [...new Set([...period.forms, ...entityForms])];
 
-  const { raw: subRaw, cacheAgeSec: subAge } = await fetchSubmissions(cik10);
+  const { raw: subRaw, cacheAgeSec: subAge } = await fetchSubmissions(cik10, deadlineAt);
   const recentRows = filingsFromRecent(subRaw?.filings?.recent);
 
-  // Full-history traversal: if the window reaches before the oldest filing in
-  // filings.recent, fetch every archive JSON whose [filingFrom, filingTo]
-  // overlaps the window.
+  // Resolve the filing-date window. Calendar/rolling/quarter periods use the
+  // parsed dates directly; "FY YYYY" resolves against the issuer's own
+  // submissions.fiscalYearEnd ("MMDD") — never silently a calendar year.
+  let startDate = period.startDate;
+  let endDate = period.endDate;
+  let periodBasis = "calendar_filing_date";
+  let fiscalYearEnd = null;
+  if (period.fiscalYear != null) {
+    fiscalYearEnd = String(subRaw?.fiscalYearEnd || "").trim();
+    const fyWin = fiscalYearWindow(period.fiscalYear, fiscalYearEnd);
+    if (!fyWin) {
+      throw httpError(
+        400,
+        `cannot resolve fiscal year ${period.fiscalYear} for CIK ${cik10}: submissions.fiscalYearEnd is missing or invalid ('${fiscalYearEnd || "none"}')`,
+        { status: "unresolved" }
+      );
+    }
+    startDate = fyWin.startDate;
+    endDate = fyWin.endDate;
+    periodBasis = "fiscal_year";
+  }
+
+  // Full-history traversal: if the window reaches the oldest filing day in
+  // filings.recent (inclusive — filings on that boundary day can straddle
+  // recent and the first archive), fetch every archive JSON whose
+  // [filingFrom, filingTo] overlaps the window. Any archive that fails to
+  // fetch or fails columnar validation is a hard error — NEVER a silent
+  // partial count or verified_zero.
   let allRows = [...recentRows];
   let historyFilesFetched = 0;
   let maxCacheAge = subAge;
   const dates = recentRows.map((f) => f.filingDate).filter(Boolean).sort();
   const oldestRecent = dates.length ? dates[0] : null;
   const files = Array.isArray(subRaw?.filings?.files) ? subRaw.filings.files : [];
-  if (oldestRecent == null || period.startDate < oldestRecent) {
+  if (oldestRecent == null || startDate <= oldestRecent) {
     for (const f of files) {
       const from = f?.filingFrom;
       const to = f?.filingTo;
-      if (!from || !to) continue;
-      if (to < period.startDate || from > period.endDate) continue;
-      const { data: arch, cacheAgeSec: archAge } = await fetchJson(ARCHIVE_URL(f.name), SUBMISSIONS_TTL_MS);
+      const overlaps =
+        (!from || from <= endDate) && (!to || to >= startDate);
+      if (!overlaps) continue;
+      if (!f?.name) {
+        throw httpError(502, "SEC submissions manifest lists an overlapping archive file with no name", {
+          status: "unavailable",
+        });
+      }
+      if (Date.now() >= deadlineAt) throw deadlineError();
+      let arch;
+      let archAge;
+      try {
+        ({ data: arch, cacheAgeSec: archAge } = await fetchJson(
+          ARCHIVE_URL(f.name),
+          SUBMISSIONS_TTL_MS,
+          deadlineAt
+        ));
+      } catch (e) {
+        if (e?.http === 504) throw e;
+        throw httpError(502, `SEC archive ${f.name} fetch failed: ${e?.message || e}`, {
+          status: "unavailable",
+        });
+      }
       historyFilesFetched++;
       maxCacheAge = Math.max(maxCacheAge, archAge);
-      allRows = allRows.concat(filingsFromRecent(arch?.filings?.recent));
+      const rows = rowsFromArchiveJson(arch, f.name); // throws 502 on malformed shape
+      if (typeof f.filingCount === "number" && f.filingCount > 0 && rows.length === 0) {
+        throw httpError(
+          502,
+          `SEC archive ${f.name} parsed 0 filings but manifest filingCount=${f.filingCount}`,
+          { status: "unavailable" }
+        );
+      }
+      allRows = allRows.concat(rows);
     }
   }
 
-  const matched = selectFilings(allRows, { startDate: period.startDate, endDate: period.endDate, forms });
+  const matched = selectFilings(allRows, { startDate, endDate, forms });
 
   const primaryTicker = Array.isArray(tickers) && tickers.length ? tickers[0] : null;
   const entityLabel = `${name || "Unknown registrant"} (${primaryTicker || `CIK ${cik10}`})`;
@@ -628,19 +791,34 @@ export async function lookupFilings(entityRaw, periodRaw, { limit = 50 } = {}) {
   const { filings, urls, filingDetails } = buildFilingViews(cik10, matched, limit);
 
   const formNote = forms.length ? ` for form(s) ${forms.join(", ")}` : "";
-  const windowNote = `${period.startDate} to ${period.endDate}`;
+  const basisNote =
+    periodBasis === "fiscal_year"
+      ? `fiscal year FY${period.fiscalYear} (fiscalYearEnd ${fiscalYearEnd})`
+      : "filing-date window";
+  const windowNote = `${startDate} to ${endDate}`;
+  const newest = matched[0] || null;
   const count = matched.length;
   const status = count > 0 ? "verified" : "verified_zero";
+  // Front-loaded answer: count, issuer, window + basis, form filter, newest
+  // filing + accession, and (showing N of M) when the list is capped.
+  const head =
+    `${entityLabel}: ${count} SEC filing${count === 1 ? "" : "s"}${formNote} — ` +
+    `${basisNote} ${windowNote}` +
+    (newest ? `; newest ${newest.form} filed ${newest.filingDate} (accession ${newest.accessionNumber})` : "") +
+    (count > filings.length ? `; showing ${filings.length} of ${count}` : "") +
+    ".";
   const answer =
     count > 0
-      ? `${entityLabel} has ${count} SEC filing(s)${formNote} in ${windowNote}; newest first: ${filings[0]}.`
-      : `${entityLabel} has 0 SEC filings${formNote} in ${windowNote} (verified against SEC EDGAR submissions${historyFilesFetched ? ` incl. ${historyFilesFetched} archive file(s)` : ""}).`;
+      ? `${head} Newest first: ${filings.slice(0, 3).join(" | ")}${filings.length > 3 ? " …" : ""}.`
+      : `${head} Verified against SEC EDGAR submissions${historyFilesFetched ? ` incl. ${historyFilesFetched} archive file(s)` : ""}: no matching filings.`;
 
   const source = SUBMISSIONS_URL(cik10);
   const evidence = createHash("sha256")
     .update(
       JSON.stringify({
-        cik10, name, startDate: period.startDate, endDate: period.endDate, forms,
+        cik10, name, startDate, endDate, forms,
+        period_basis: periodBasis,
+        fiscal_year: period.fiscalYear ?? null,
         filing_count: count,
         filings: matched.map((f) => [f.accessionNumber, f.filingDate, f.form]),
       })
@@ -652,8 +830,10 @@ export async function lookupFilings(entityRaw, periodRaw, { limit = 50 } = {}) {
     entity: entityLabel,
     cik: cik10,
     tickers,
-    period_start: period.startDate,
-    period_end: period.endDate,
+    period_start: startDate,
+    period_end: endDate,
+    period_basis: periodBasis,
+    fiscal_year_end: fiscalYearEnd,
     form_filter: forms,
     filing_count: count,
     filings,
@@ -669,6 +849,6 @@ export async function lookupFilings(entityRaw, periodRaw, { limit = 50 } = {}) {
     status,
     verdict: status,
     confidence: count > 0 ? 1.0 : 0.9,
-    reason: `SEC EDGAR submissions API for CIK ${cik10}${historyFilesFetched ? ` + ${historyFilesFetched} archive file(s)` : ""}; ${allRows.length} filing row(s) scanned, ${count} matched${forms.length ? ` form filter [${forms.join(", ")}]` : ""}; rate-limited to 5 req/s with ${SEC_UA}.`,
+    reason: `SEC EDGAR submissions API for CIK ${cik10}${historyFilesFetched ? ` + ${historyFilesFetched} archive file(s)` : ""}; ${allRows.length} filing row(s) scanned, ${count} matched${forms.length ? ` form filter [${forms.join(", ")}]` : ""}${periodBasis === "fiscal_year" ? `; fiscal-year window FY${period.fiscalYear} resolved from fiscalYearEnd ${fiscalYearEnd}` : ""}; rate-limited to 5 req/s with ${SEC_UA}.`,
   };
 }

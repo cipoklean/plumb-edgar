@@ -65,12 +65,15 @@ async function readBody(req) {
   for await (const c of req) chunks.push(c);
   const text = Buffer.concat(chunks).toString("utf8").trim();
   if (!text) return {};
+  let parsed;
   try {
-    const parsed = JSON.parse(text);
-    return parsed && typeof parsed === "object" ? parsed : {};
+    parsed = JSON.parse(text);
   } catch {
-    return {};
+    // A non-empty body that is not valid JSON is a client error — never
+    // silently fall back to the URL query parameters.
+    throw Object.assign(new Error("invalid JSON request body"), { http: 400, status: "unresolved" });
   }
+  return parsed && typeof parsed === "object" ? parsed : {};
 }
 
 const routes = {
@@ -90,7 +93,7 @@ const routes = {
   "/health": async () => ({
     ok: true,
     service: "plumb-edgar",
-    version: "0.1.0",
+    version: "0.1.1",
     started_at: STARTED_AT,
     as_of: new Date().toISOString(),
     stats,
@@ -109,9 +112,22 @@ const server = http.createServer(async (req, res) => {
   }
   try {
     const body = req.method === "POST" ? await readBody(req) : {};
+    // entity/period supplied by BOTH URL query and JSON body must agree —
+    // a conflict is a client error, never a silent precedence pick.
+    const pick = (key) => {
+      const b = body[key];
+      const q = url.searchParams.get(key);
+      if (b != null && q != null && String(b).trim() !== String(q).trim()) {
+        throw Object.assign(new Error(`conflicting ${key} between URL query and JSON body`), {
+          http: 400,
+          status: "unresolved",
+        });
+      }
+      return b ?? q;
+    };
     const params = {
-      entity: body.entity ?? url.searchParams.get("entity"),
-      period: body.period ?? url.searchParams.get("period"),
+      entity: pick("entity"),
+      period: pick("period"),
       limit: body.limit ?? url.searchParams.get("limit"),
     };
     const out = await handler(params);
@@ -144,7 +160,7 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, HOST, () => {
-  console.log(`plumb-edgar v0.1.0 listening on http://${HOST}:${PORT} — paths: ${Object.keys(routes).join(", ")}`);
+  console.log(`plumb-edgar v0.1.1 listening on http://${HOST}:${PORT} — paths: ${Object.keys(routes).join(", ")}`);
 });
 
 for (const sig of ["SIGTERM", "SIGINT"]) {
