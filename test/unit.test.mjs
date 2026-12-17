@@ -14,6 +14,8 @@ import {
   selectFilings,
   buildFilingViews,
   lookupFilings,
+  validateSubmissions,
+  resolveEntity,
 } from "../src/edgar.mjs";
 
 const NOW = new Date("2026-12-17T12:00:00Z");
@@ -373,8 +375,9 @@ function stubFetch(routes) {
   };
 }
 
-function submissionsFixture({ cikName = "Test Co", tickers = ["TST"], fiscalYearEnd = "1231", recent = [], files = [] } = {}) {
+function submissionsFixture({ cik = null, cikName = "Test Co", tickers = ["TST"], fiscalYearEnd = "1231", recent = [], files = [] } = {}) {
   return {
+    ...(cik != null ? { cik } : {}),
     name: cikName,
     tickers,
     fiscalYearEnd,
@@ -394,6 +397,7 @@ const RECENT_ONE_2024 = {
 
 test("lookupFilings traverses top-level archive JSON and counts old filings", async (t) => {
   const sub = submissionsFixture({
+    cik: 320193,
     cikName: "Apple Inc.",
     tickers: ["AAPL"],
     fiscalYearEnd: "0927",
@@ -422,6 +426,7 @@ test("lookupFilings traverses top-level archive JSON and counts old filings", as
 
 test("lookupFilings fails unavailable (never verified_zero) on malformed archive", async (t) => {
   const sub = submissionsFixture({
+    cik: 789019,
     cikName: "Microsoft Corp.",
     tickers: ["MSFT"],
     recent: RECENT_ONE_2024,
@@ -446,6 +451,7 @@ test("lookupFilings fails unavailable (never verified_zero) on malformed archive
 
 test("lookupFilings fails unavailable when an overlapping archive cannot be fetched", async (t) => {
   const sub = submissionsFixture({
+    cik: 1045810,
     cikName: "NVIDIA Corp.",
     tickers: ["NVDA"],
     recent: RECENT_ONE_2024,
@@ -468,47 +474,51 @@ test("lookupFilings fails unavailable when an overlapping archive cannot be fetc
   );
 });
 
-test("lookupFilings resolves FY windows from submissions.fiscalYearEnd", async (t) => {
+test("lookupFilings refuses reporting fiscal years as unresolved (never a wrong window)", async (t) => {
+  // B-03/H2: a FY answer requires historical issuer evidence this service does
+  // not carry — "10-Q in FY 2025" must refuse, never silently substitute a
+  // calendar year or a single current fiscalYearEnd guess.
   const sub = submissionsFixture({
+    cik: 1555555,
     cikName: "FY Test Co",
     tickers: ["FYCO"],
     fiscalYearEnd: "0927",
     recent: RECENT_ONE_2024,
     files: [],
   });
-  // Direct CIK keeps this fixture off the AAPL submissions-cache entry used above.
   const restore = stubFetch({ "submissions/CIK0001555555.json": sub });
   t.after(restore);
-  const out = await lookupFilings("CIK 0001555555", "10-Q in FY 2025");
-  assert.equal(out.period_basis, "fiscal_year");
-  assert.equal(out.fiscal_year_end, "0927");
-  assert.equal(out.period_start, "2024-09-28");
-  assert.equal(out.period_end, "2025-09-27");
-  assert.equal(out.filing_count, 1); // the 2024-11-15 10-Q sits inside FY2025
-  assert.match(out.answer, /fiscal year FY2025/);
-});
-
-test("lookupFilings rejects FY requests when fiscalYearEnd is missing", async (t) => {
-  const sub = submissionsFixture({
-    cikName: "No FY End Co",
-    tickers: ["NFY"],
-    fiscalYearEnd: "",
-    recent: RECENT_ONE_2024,
-    files: [],
-  });
-  // Entity resolves via company_tickers path? Use direct CIK to skip ticker file.
-  const restore = stubFetch({
-    "submissions/CIK0001999999.json": sub,
-  });
-  t.after(restore);
   await assert.rejects(
-    () => lookupFilings("CIK 0001999999", "10-Q in FY 2025"),
+    () => lookupFilings("CIK 0001555555", "10-Q in FY 2025"),
+    (e) => {
+      assert.equal(e.http, 400);
+      assert.equal(e.status, "unresolved");
+      assert.match(e.message, /reporting fiscal years require historical issuer evidence/);
+      return true;
+    }
+  );
+  await assert.rejects(
+    () => lookupFilings("CIK 0001555555", "FY2024"),
     (e) => {
       assert.equal(e.http, 400);
       assert.equal(e.status, "unresolved");
       return true;
     }
   );
+});
+
+test("lookupFilings rejects quarter+FY mixes and open-ended 'before' windows", async () => {
+  for (const bad of ["Q3 FY2025", "FY 2025 Q3", "before 2025-01-01", "before 2020"]) {
+    await assert.rejects(
+      () => lookupFilings("CIK 0001555555", bad),
+      (e) => {
+        assert.equal(e.http, 400);
+        assert.equal(e.status, "unresolved");
+        return true;
+      },
+      `expected unresolved refusal for '${bad}'`
+    );
+  }
 });
 
 test("server POST: invalid JSON never falls back to URL params; query/body conflicts rejected", async (t) => {
@@ -570,4 +580,430 @@ test("server.mjs keeps the /health privacy contract", () => {
   assert.ok(rs[0].includes('"/health"'), "recordStat must exclude /health");
   assert.ok(rs[0].includes('"/edgar/health"'), "recordStat must exclude /edgar/health");
   assert.ok(src.includes('"x-miner-status"'));
+});
+
+
+// ---------------------------------------------------------------------------
+// Round-3 audit regressions: B-02 validation, H-01 exact entity, B-03 live
+// cases, archive conflict/count equality, H-02 deadline behavior, M-01
+// transport contract.
+// ---------------------------------------------------------------------------
+
+test("validateSubmissions rejects incomplete payloads as 502 unavailable (B-02)", () => {
+  const good = {
+    cik: 320193,
+    name: "Apple Inc.",
+    filings: {
+      recent: {
+        accessionNumber: ["0000320193-25-000001"],
+        filingDate: ["2025-10-31"],
+        form: ["10-K"],
+        reportDate: ["2025-09-27"],
+        acceptanceDateTime: ["2025-10-31T20:00:00.000Z"],
+        primaryDocument: ["aapl-20250927.htm"],
+        primaryDocDescription: ["10-K"],
+      },
+      files: [
+        { name: "CIK0000320193-submissions-001.json", filingCount: 100, filingFrom: "1994-01-04", filingTo: "2009-12-31" },
+      ],
+    },
+  };
+  assert.equal(validateSubmissions(good, "0000320193"), good);
+  const bad = [];
+  const mut = (fn) => { const c = JSON.parse(JSON.stringify(good)); fn(c); return c; };
+  bad.push(["no cik", mut((c) => delete c.cik)]);
+  bad.push(["wrong cik", mut((c) => (c.cik = 1111111))]);
+  bad.push(["missing recent", mut((c) => delete c.filings.recent)]);
+  bad.push(["unequal columns", mut((c) => (c.filings.recent.form = []))]);
+  bad.push(["extra column wrong length", mut((c) => (c.filings.recent.reportDate = []))]);
+  bad.push(["blank accession", mut((c) => (c.filings.recent.accessionNumber = ["  "]))]);
+  bad.push(["invalid filingDate", mut((c) => (c.filings.recent.filingDate = ["2025-02-30"]))]);
+  bad.push(["blank form", mut((c) => (c.filings.recent.form = [""]))]);
+  bad.push(["missing files array", mut((c) => delete c.filings.files)]);
+  bad.push(["file entry no name", mut((c) => (c.filings.files[0].name = ""))]);
+  bad.push(["file entry bad dates", mut((c) => (c.filings.files[0].filingFrom = "not-a-date"))]);
+  bad.push(["inverted range", mut((c) => { c.filings.files[0].filingFrom = "2009-12-31"; c.filings.files[0].filingTo = "1994-01-04"; })]);
+  bad.push(["negative count", mut((c) => (c.filings.files[0].filingCount = -1))]);
+  bad.push(["non-integer count", mut((c) => (c.filings.files[0].filingCount = 1.5))]);
+  bad.push(["non-object", "junk"]);
+  for (const [label, fixture] of bad) {
+    assert.throws(
+      () => validateSubmissions(fixture, "0000320193"),
+      (e) => {
+        assert.equal(e.http, 502, `${label}: expected 502, got ${e.http}`);
+        assert.equal(e.status, "unavailable");
+        return true;
+      },
+      `expected 502 unavailable for ${label}`
+    );
+  }
+});
+
+test("incomplete submissions never produce verified_zero: empty form arrays fail unavailable", async (t) => {
+  // The exact B-02 report case: truncated/empty parallel columns degrade to a
+  // confident zero count. Now they must throw 502 unavailable.
+  const sub = submissionsFixture({
+    cik: 1655555,
+    cikName: "Truncated Co",
+    recent: { accessionNumber: ["0000000001-24-000001"], filingDate: [], form: [] },
+    files: [],
+  });
+  const restore = stubFetch({ "submissions/CIK0001655555.json": sub });
+  t.after(restore);
+  await assert.rejects(
+    () => lookupFilings("CIK 0001655555", "2024"),
+    (e) => {
+      assert.equal(e.http, 502);
+      assert.equal(e.status, "unavailable");
+      return true;
+    }
+  );
+});
+
+test("valid complete submissions with no matches still returns verified_zero", async (t) => {
+  const sub = submissionsFixture({
+    cik: 1666666,
+    cikName: "Quiet Co",
+    recent: RECENT_ONE_2024,
+    files: [],
+  });
+  const restore = stubFetch({ "submissions/CIK0001666666.json": sub });
+  t.after(restore);
+  const out = await lookupFilings("CIK 0001666666", "8-K in 2024");
+  assert.equal(out.status, "verified_zero");
+  assert.equal(out.filing_count, 0);
+});
+
+test("resolveEntity never resolves a fictitious issuer by prefix (H-01)", async (t) => {
+  // One combined stub: stacking two stubs would restore in order and risk
+  // leaving the inner stub active for later tests.
+  const restore = stubFetch({
+    "company_tickers.json": {
+      0: { cik_str: 320193, ticker: "AAPL", title: "Apple Inc." },
+      1: { cik_str: 789019, ticker: "MSFT", title: "MICROSOFT CORP" },
+    },
+    "submissions/CIK0000320193.json": submissionsFixture({ cik: 320193, cikName: "Apple Inc.", recent: RECENT_ONE_2024 }),
+  });
+  t.after(restore);
+  await assert.rejects(
+    () => resolveEntity("Apple Optical Networking Division"),
+    (e) => {
+      assert.equal(e.http, 400);
+      assert.equal(e.status, "unresolved");
+      return true;
+    }
+  );
+  // Exact legal name and exact ticker still resolve identically.
+  const byTicker = await resolveEntity("AAPL");
+  const byName = await resolveEntity("Apple Inc.");
+  assert.equal(byTicker.cik10, "0000320193");
+  assert.equal(byName.cik10, byTicker.cik10);
+});
+
+test("conflicting duplicate accessions across recent+archive fail unavailable", async (t) => {
+  const archiveConflict = {
+    accessionNumber: ["0000000001-24-000001"], // same accession as RECENT_ONE_2024...
+    filingDate: ["2015-06-01"], // ...but a DIFFERENT filingDate
+    form: ["8-K"],
+  };
+  const sub = submissionsFixture({
+    cik: 1777777,
+    cikName: "Conflict Co",
+    recent: RECENT_ONE_2024,
+    files: [{ name: "CIK0001777777-submissions-001.json", filingCount: 1, filingFrom: "2015-01-01", filingTo: "2015-12-31" }],
+  });
+  const restore = stubFetch({
+    "submissions/CIK0001777777.json": sub,
+    "CIK0001777777-submissions-001.json": archiveConflict,
+  });
+  t.after(restore);
+  await assert.rejects(
+    () => lookupFilings("CIK 0001777777", "2015-01-01 to 2024-12-31"),
+    (e) => {
+      assert.equal(e.http, 502);
+      assert.equal(e.status, "unavailable");
+      assert.match(e.message, /conflict/);
+      return true;
+    }
+  );
+});
+
+test("archive declared-count mismatch fails unavailable", async (t) => {
+  const sub = submissionsFixture({
+    cik: 1888888,
+    cikName: "Count Co",
+    recent: RECENT_ONE_2024,
+    files: [{ name: "CIK0001888888-submissions-001.json", filingCount: 99, filingFrom: "2015-01-01", filingTo: "2015-12-31" }],
+  });
+  const restore = stubFetch({
+    "submissions/CIK0001888888.json": sub,
+    "CIK0001888888-submissions-001.json": {
+      accessionNumber: ["0000000099-15-000001"],
+      filingDate: ["2015-06-01"],
+      form: ["8-K"],
+    },
+  });
+  t.after(restore);
+  await assert.rejects(
+    () => lookupFilings("CIK 0001888888", "2015"),
+    (e) => {
+      assert.equal(e.http, 502);
+      assert.match(e.message, /filingCount=99/);
+      return true;
+    }
+  );
+});
+
+test("punctuated form regression: '10-K in 2025.' counts exactly like '10-K in 2025' (B-03 live case)", async (t) => {
+  const sub = submissionsFixture({
+    cik: 1444444,
+    cikName: "Dot Co",
+    recent: RECENT_ONE_2024,
+    files: [],
+  });
+  const restore = stubFetch({ "submissions/CIK0001444444.json": sub });
+  t.after(restore);
+  const plain = await lookupFilings("CIK 0001444444", "10-Q in 2024");
+  const punct = await lookupFilings("CIK 0001444444", "10-Q in 2024.");
+  assert.equal(plain.filing_count, punct.filing_count);
+  assert.equal(punct.filing_count, 1);
+});
+
+test("concurrent waiters share one upstream fetch and each is deadline-bounded (H-02)", async (t) => {
+  let fetches = 0;
+  const slowPayload = submissionsFixture({ cik: 1333333, cikName: "Slow Co", recent: RECENT_ONE_2024 });
+  const orig = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    fetches++;
+    await new Promise((r) => setTimeout(r, 60)); // slow body
+    return new Response(JSON.stringify(slowPayload), { status: 200 });
+  };
+  t.after(() => { globalThis.fetch = orig; });
+  const [a, b] = await Promise.all([
+    lookupFilings("CIK 0001333333", "2024"),
+    lookupFilings("CIK 0001333333", "2024"),
+  ]);
+  assert.equal(a.filing_count, b.filing_count);
+  assert.equal(fetches, 1, `expected 1 coalesced upstream fetch, got ${fetches}`);
+});
+
+test("a slow upstream body blows the deadline instead of hanging past it (H-02)", async (t) => {
+  const orig = globalThis.fetch;
+  globalThis.fetch = async () => {
+    await new Promise((r) => setTimeout(r, 5000));
+    return new Response(JSON.stringify({}), { status: 200 });
+  };
+  t.after(() => { globalThis.fetch = orig; });
+  const t0 = Date.now();
+  await assert.rejects(
+    () => lookupFilings("CIK 0001222222", "2024", { deadlineAt: Date.now() + 800 }),
+    (e) => {
+      assert.equal(e.http, 504);
+      assert.equal(e.status, "unavailable");
+      return true;
+    }
+  );
+  const elapsed = Date.now() - t0;
+  assert.ok(elapsed < 3000, `expected exit well under 3s, took ${elapsed}ms`);
+});
+
+test("server transport: 405 on unsupported methods, strict POST shapes, limit rules, duplicate conflicts (M-01)", async (t) => {
+  const { spawn } = await import("node:child_process");
+  const { fileURLToPath } = await import("node:url");
+  const port = 18815;
+  const proc = spawn(process.execPath, ["src/server.mjs"], {
+    cwd: fileURLToPath(new URL("..", import.meta.url)),
+    env: { ...process.env, PORT: String(port), HOST: "127.0.0.1" },
+    stdio: ["ignore", "ignore", "pipe"],
+  });
+  let spawnErr = "";
+  proc.stderr.on("data", (d) => { spawnErr += d; });
+  t.after(() => proc.kill());
+  const base = `http://127.0.0.1:${port}`;
+  let up = false;
+  for (let i = 0; i < 60; i++) {
+    try {
+      const r = await fetch(`${base}/health`);
+      if (r.ok) { up = true; break; }
+    } catch {}
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  assert.ok(up, `plumb-edgar server did not start for transport tests: ${spawnErr.slice(0, 300)}`);
+
+  // 405 for unsupported methods on filings routes.
+  for (const method of ["PUT", "DELETE", "PATCH"]) {
+    const r = await fetch(`${base}/v1/filings?entity=Apple&period=2025`, { method });
+    const body405 = await r.text();
+    assert.equal(r.status, 405, `${method} expected 405, got ${r.status}: ${body405.slice(0, 120)}`);
+  }
+
+  // POST with array body / scalar body / empty body: rejected, never a success signal.
+  for (const [label, body] of [
+    ["array", "[]"],
+    ["null", "null"],
+    ["scalar", "42"],
+    ["empty", ""],
+  ]) {
+    const r = await fetch(`${base}/v1/filings`, { method: "POST", headers: { "content-type": "application/json" }, body });
+    const j = await r.json();
+    assert.equal(j.signal_status, "error", `${label} body must not produce a success signal`);
+  }
+
+  // Conflicting duplicate query keys are refused.
+  const dup = await fetch(`${base}/v1/filings?entity=Apple&entity=Microsoft&period=2025`);
+  assert.equal((await dup.json()).signal_status, "error");
+
+  // limit must be an integer in 1..200.
+  for (const lim of ["0", "201", "1.5", "abc"]) {
+    const r = await fetch(`${base}/v1/filings?entity=Apple&period=2025&limit=${lim}`);
+    const j = await r.json();
+    assert.equal(j.signal_status, "error", `limit=${lim} must error`);
+    assert.match(j.error, /limit/);
+  }
+
+  // GET/POST equivalence WITHOUT any upstream dependency: an invalid period
+  // fails parsing before any network is needed, identically on both routes.
+  const g = await (await fetch(`${base}/v1/filings?entity=Apple&period=flibbertigibbet`)).json();
+  const p = await (
+    await fetch(`${base}/v1/filings`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ entity: "Apple", period: "flibbertigibbet" }),
+    })
+  ).json();
+  assert.equal(g.signal_status, "error");
+  assert.equal(p.signal_status, "error");
+  assert.equal(g.status, p.status);
+
+  // Invalid param SHAPES: booleans/arrays/nulls never coerce into valid input.
+  for (const [label, body] of [
+    ["limit true", { entity: "Apple", period: "2025", limit: true }],
+    ["limit array", { entity: "Apple", period: "2025", limit: [1] }],
+    ["entity null", { entity: null, period: "2025" }],
+    ["entity number", { entity: 42, period: "2025" }],
+    ["period null", { entity: "Apple", period: null }],
+    ["period object", { entity: "Apple", period: { y: 2025 } }],
+  ]) {
+    const r = await fetch(`${base}/v1/filings`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const j = await r.json();
+    assert.equal(j.signal_status, "error", `${label} must error, got: ${JSON.stringify(j).slice(0, 120)}`);
+  }
+
+  // Conflicting entity/period across body and query string is refused.
+  const conflict = await (
+    await fetch(`${base}/v1/filings?entity=Microsoft`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ entity: "Apple", period: "2025" }),
+    })
+  ).json();
+  assert.equal(conflict.signal_status, "error");
+  assert.match(conflict.error, /conflicting/i);
+});
+
+
+test("parsePeriod rejects rolling+absolute combinations as conflicting windows", () => {
+  for (const p of ["last 30 days since 2024-01-01", "past 2 weeks in 2024", "ytd 2024"]) {
+    assert.throws(() => parsePeriod(p), (e) => {
+      assert.equal(e.http, 400);
+      assert.match(e.message, /conflicting|unsupported|unparseable|cannot/i);
+      return true;
+    }, `expected refusal for '${p}'`);
+  }
+  // pure rolling windows still parse
+  const ok = parsePeriod("last 30 days");
+  assert.ok(ok.startDate && ok.endDate);
+});
+
+test("malformed archive is never cached: upstream fix is picked up on the very next lookup", async (t) => {
+  // Archive validation runs INSIDE fetchJson before caching — a malformed
+  // body must fail the request AND leave the cache empty, so a corrected
+  // upstream response succeeds immediately after.
+  const sub = submissionsFixture({
+    cik: 1770001,
+    cikName: "Flaky Archive Co",
+    recent: RECENT_ONE_2024,
+    files: [{ name: "CIK0001770001-submissions-001.json", filingCount: 1, filingFrom: "2015-01-01", filingTo: "2015-12-31" }],
+  });
+  const goodArchive = {
+    accessionNumber: ["0000000002-15-000001"],
+    filingDate: ["2015-06-15"],
+    form: ["10-Q"],
+    reportDate: ["2015-03-31"],
+    acceptanceDateTime: ["2015-06-15T20:00:00.000Z"],
+    primaryDocument: ["f-2015.htm"],
+    primaryDocDescription: ["10-Q"],
+  };
+  let archivePayload = { accessionNumber: ["0000000002-15-000001"], filingDate: [], form: [] }; // malformed: unequal columns
+  const orig = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    if (u.includes("submissions/CIK0001770001.json")) return new Response(JSON.stringify(sub), { status: 200 });
+    if (u.includes("CIK0001770001-submissions-001.json")) return new Response(JSON.stringify(archivePayload), { status: 200 });
+    return new Response("not found", { status: 404 });
+  };
+  t.after(() => { globalThis.fetch = orig; });
+
+  await assert.rejects(() => lookupFilings("CIK 0001770001", "10-Q in 2015"), (e) => {
+    assert.equal(e.http, 502);
+    assert.equal(e.status, "unavailable");
+    return true;
+  });
+  // Upstream fixes the archive; the very next lookup must succeed — proof the
+  // malformed body was never cached.
+  archivePayload = goodArchive;
+  const out = await lookupFilings("CIK 0001770001", "10-Q in 2015");
+  assert.equal(out.status, "verified");
+  assert.equal(out.filing_count, 1);
+});
+
+test("declared-count mismatch is validated before caching as well", async (t) => {
+  const sub = submissionsFixture({
+    cik: 1880001,
+    cikName: "Miscount Co",
+    recent: RECENT_ONE_2024,
+    files: [{ name: "CIK0001880001-submissions-001.json", filingCount: 5, filingFrom: "2015-01-01", filingTo: "2015-12-31" }],
+  });
+  const oneRowArchive = {
+    accessionNumber: ["0000000003-15-000001"],
+    filingDate: ["2015-06-15"],
+    form: ["10-Q"],
+  };
+  const restore = stubFetch({
+    "submissions/CIK0001880001.json": sub,
+    "CIK0001880001-submissions-001.json": oneRowArchive,
+  });
+  t.after(restore);
+  await assert.rejects(() => lookupFilings("CIK 0001880001", "10-Q in 2015"), (e) => {
+    assert.equal(e.http, 502);
+    assert.match(e.message, /filingCount|inconsistent/i);
+    return true;
+  });
+});
+
+test("conflicting entity/period form filters are refused, never unioned", async (t) => {
+  const sub = submissionsFixture({
+    cik: 1990001,
+    cikName: "Form Mix Co",
+    recent: RECENT_ONE_2024,
+    files: [],
+  });
+  const restore = stubFetch({ "submissions/CIK0001990001.json": sub });
+  t.after(restore);
+  // entity carries a trailing 10-Q, period asks for 10-K: hard conflict.
+  await assert.rejects(
+    () => lookupFilings("CIK 0001990001 10-Q", "10-K in 2025"),
+    (e) => {
+      assert.equal(e.http, 400);
+      assert.match(e.message, /conflicting entity and period form filters/);
+      return true;
+    }
+  );
+  // agreeing filters still work
+  const out = await lookupFilings("CIK 0001990001 10-Q", "10-Q in 2024");
+  assert.equal(out.status, "verified");
 });

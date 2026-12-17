@@ -1,15 +1,18 @@
 // server.mjs — Plumbline Edgar HTTP surface.
 // GET and POST on /v1/filings and /edgar/v1/filings, plus /health and
-// /edgar/health. Same privacy contract as plumb v0.3.1: /health* never
-// touches stats, and recent_errors stores only enumerated error_code values —
-// never raw queries or free-text error strings on the public surface.
+// /edgar/health. Unsupported methods are 405. Handled failures keep the
+// declared envelope: HTTP 200 + signal_status:"error". Logs carry a random
+// request id, path, version, time, result class, latency and parameter
+// presence booleans ONLY — never raw query text or error strings.
 
 import http from "node:http";
-import { lookupFilings } from "./edgar.mjs";
+import { randomUUID } from "node:crypto";
+import { lookupFilings, DEADLINE_MS } from "./edgar.mjs";
 
 const PORT = Number(process.env.PORT || 8715);
 const HOST = process.env.HOST || "127.0.0.1";
 const STARTED_AT = new Date().toISOString();
+const VERSION = "0.1.2";
 
 const stats = {
   requests: 0,
@@ -36,7 +39,7 @@ function minerStatusFor(out, e) {
   return out?.status === "verified_zero" ? "verified_zero" : "ok";
 }
 
-function recordStat(pathname, ok, queryStr, ms, errorCode) {
+function recordStat(pathname, ok, ms, errorCode, presence) {
   if (pathname === "/health" || pathname === "/edgar/health") return;
   stats.requests++;
   if (ok) stats.ok++;
@@ -44,13 +47,19 @@ function recordStat(pathname, ok, queryStr, ms, errorCode) {
   const bucket = (stats.by_path[pathname] ||= { ok: 0, error: 0 });
   if (ok) bucket.ok++;
   else bucket.error++;
+  // M-02: no raw query strings, params or error text in logs — only the
+  // request id, route, version, result class, latency and presence flags.
   console.log(
     JSON.stringify({
+      id: randomUUID(),
       ts: new Date().toISOString(),
       path: pathname,
-      query: queryStr,
-      status: ok ? "ok" : "error",
+      version: VERSION,
+      result: ok ? "ok" : "error",
       ms,
+      has_entity: Boolean(presence?.entity),
+      has_period: Boolean(presence?.period),
+      has_limit: Boolean(presence?.limit),
       ...(errorCode ? { error_code: errorCode } : {}),
     })
   );
@@ -60,11 +69,45 @@ function recordStat(pathname, ok, queryStr, ms, errorCode) {
   }
 }
 
-async function readBody(req) {
-  const chunks = [];
-  for await (const c of req) chunks.push(c);
-  const text = Buffer.concat(chunks).toString("utf8").trim();
-  if (!text) return {};
+// readBody is bounded by the SAME request-wide deadline as the upstream
+// lookups: the clock starts at server entry, not after the body arrives.
+const MAX_BODY_BYTES = 64 * 1024;
+
+async function readBody(req, deadlineAt) {
+  // The deadline is ABSOLUTE: it fires even when the client goes silent and
+  // no further chunks ever arrive to re-check the clock.
+  let timer;
+  const expiry = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      reject(Object.assign(new Error("request deadline exceeded while reading body"), { http: 504, status: "unavailable" }));
+    }, Math.max(1, deadlineAt - Date.now()));
+  });
+  const consume = (async () => {
+    const chunks = [];
+    let size = 0;
+    for await (const c of req) {
+      chunks.push(c);
+      size += c.length;
+      if (size > MAX_BODY_BYTES) {
+        throw Object.assign(new Error(`request body exceeds ${MAX_BODY_BYTES} bytes`), { http: 400, status: "unresolved" });
+      }
+    }
+    return Buffer.concat(chunks).toString("utf8");
+  })();
+  consume.catch(() => {}); // abandoning the loser of the race is not an unhandled rejection
+  let rawText;
+  try {
+    rawText = await Promise.race([consume, expiry]);
+  } finally {
+    clearTimeout(timer);
+  }
+  const text = rawText.trim();
+  if (!text) {
+    throw Object.assign(new Error("empty POST body: send a JSON object with entity and period"), {
+      http: 400,
+      status: "unresolved",
+    });
+  }
   let parsed;
   try {
     parsed = JSON.parse(text);
@@ -73,69 +116,105 @@ async function readBody(req) {
     // silently fall back to the URL query parameters.
     throw Object.assign(new Error("invalid JSON request body"), { http: 400, status: "unresolved" });
   }
-  return parsed && typeof parsed === "object" ? parsed : {};
+  // Only a plain JSON object is a valid request envelope: arrays, nulls and
+  // scalars can never fall through to query data.
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw Object.assign(new Error("POST body must be a plain JSON object"), { http: 400, status: "unresolved" });
+  }
+  return parsed;
 }
 
-const routes = {
-  "/v1/filings": async (params) => {
-    const entity = params.entity;
-    const period = params.period;
-    if (!entity || !period) {
-      throw Object.assign(new Error("missing required parameters: entity and period"), {
-        http: 400,
-        status: "unresolved",
-      });
+const bad = (msg) => Object.assign(new Error(msg), { http: 400, status: "unresolved" });
+
+/**
+ * Merge one logical parameter across the JSON body and EVERY URL query
+ * occurrence: repeated keys with conflicting values are a client error,
+ * never a silent first-wins pick.
+ */
+function pickParam(key, body, searchParams) {
+  const values = [];
+  const b = body?.[key];
+  if (body && key in body && b === null) throw bad(`invalid null ${key} in request body`);
+  if (b != null) values.push(b);
+  for (const v of searchParams.getAll(key)) values.push(v);
+  const distinct = [...new Set(values.map((v) => String(v).trim()))];
+  if (distinct.length > 1) throw bad(`conflicting ${key} values in request`);
+  return values.length ? values[0] : null;
+}
+
+async function filingsHandler(params, deadlineAt) {
+  const { entity, period, limit } = params;
+  // Wrong-typed JSON values are client errors, never silently coerced.
+  if (entity != null && typeof entity !== "string") throw bad("entity must be a string");
+  if (period != null && typeof period !== "string") throw bad("period must be a string");
+  if (entity == null || entity === "" || period == null || period === "") {
+    throw bad("missing required parameters: entity and period");
+  }
+  let lim = 50;
+  if (limit != null) {
+    const validShape =
+      (typeof limit === "number" && Number.isInteger(limit)) ||
+      (typeof limit === "string" && /^\d+$/.test(limit.trim()));
+    if (!validShape) {
+      throw bad("limit must be an integer between 1 and 200");
     }
-    const limit = params.limit != null ? Number(params.limit) : 50;
-    return lookupFilings(entity, period, { limit });
-  },
-  "/edgar/v1/filings": async (params) => routes["/v1/filings"](params),
-  "/health": async () => ({
-    ok: true,
-    service: "plumb-edgar",
-    version: "0.1.1",
-    started_at: STARTED_AT,
-    as_of: new Date().toISOString(),
-    stats,
-  }),
-  "/edgar/health": async () => routes["/health"](),
-};
+    const n = Number(limit);
+    if (!Number.isInteger(n) || n < 1 || n > 200) {
+      throw bad("limit must be an integer between 1 and 200");
+    }
+    lim = n;
+  }
+  return lookupFilings(entity, period, { limit: lim, deadlineAt });
+}
 
 const server = http.createServer(async (req, res) => {
+  const started = Date.now(); // request-wide clock starts at server entry
+  const deadlineAt = started + DEADLINE_MS;
   const url = new URL(req.url, `http://${req.headers.host || "localhost"}`);
-  const handler = routes[url.pathname];
-  const started = Date.now();
-  if (!handler) {
+  const pathname = url.pathname;
+  const isFilings = pathname === "/v1/filings" || pathname === "/edgar/v1/filings";
+  const isHealth = pathname === "/health" || pathname === "/edgar/health";
+
+  if (!isFilings && !isHealth) {
     res.writeHead(404, { "content-type": "application/json" });
-    res.end(JSON.stringify({ error: `unknown path ${url.pathname}`, paths: Object.keys(routes) }));
+    res.end(JSON.stringify({ error: `unknown path ${pathname}`, paths: ["/v1/filings", "/edgar/v1/filings", "/health", "/edgar/health"] }));
     return;
   }
+  if (req.method !== "GET" && req.method !== "POST") {
+    res.writeHead(405, { "content-type": "application/json", allow: "GET, POST" });
+    res.end(JSON.stringify({ error: `method ${req.method} not supported on ${pathname}`, allow: ["GET", "POST"] }));
+    return;
+  }
+  if (isHealth) {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(
+      JSON.stringify({
+        ok: true,
+        service: "plumb-edgar",
+        version: VERSION,
+        started_at: STARTED_AT,
+        as_of: new Date().toISOString(),
+        stats,
+      })
+    );
+    return;
+  }
+
+  let presence = {};
   try {
-    const body = req.method === "POST" ? await readBody(req) : {};
-    // entity/period supplied by BOTH URL query and JSON body must agree —
-    // a conflict is a client error, never a silent precedence pick.
-    const pick = (key) => {
-      const b = body[key];
-      const q = url.searchParams.get(key);
-      if (b != null && q != null && String(b).trim() !== String(q).trim()) {
-        throw Object.assign(new Error(`conflicting ${key} between URL query and JSON body`), {
-          http: 400,
-          status: "unresolved",
-        });
-      }
-      return b ?? q;
-    };
+    const body = req.method === "POST" ? await readBody(req, deadlineAt) : null;
     const params = {
-      entity: pick("entity"),
-      period: pick("period"),
-      limit: body.limit ?? url.searchParams.get("limit"),
+      entity: pickParam("entity", body, url.searchParams),
+      period: pickParam("period", body, url.searchParams),
+      limit: pickParam("limit", body, url.searchParams),
     };
-    const out = await handler(params);
+    presence = { entity: params.entity != null, period: params.period != null, limit: params.limit != null };
+    const out = await filingsHandler(params, deadlineAt);
     const ms = Date.now() - started;
     out.signal_status = "ok";
     out.served_by = "plumb-edgar";
     out.latency_ms = ms;
-    recordStat(url.pathname, true, url.search, ms, null);
+    recordStat(pathname, true, ms, null, presence);
     res.writeHead(200, {
       "content-type": "application/json",
       "x-miner-status": minerStatusFor(out, null),
@@ -143,7 +222,7 @@ const server = http.createServer(async (req, res) => {
     res.end(JSON.stringify(out));
   } catch (e) {
     const ms = Date.now() - started;
-    recordStat(url.pathname, false, url.search, ms, errorCodeFor(e));
+    recordStat(pathname, false, ms, errorCodeFor(e), presence);
     res.writeHead(200, {
       "content-type": "application/json",
       "x-miner-status": minerStatusFor(null, e),
@@ -153,14 +232,14 @@ const server = http.createServer(async (req, res) => {
         signal_status: "error",
         status: e.status || "error",
         error: e.message,
-        path: url.pathname,
+        path: pathname,
       })
     );
   }
 });
 
 server.listen(PORT, HOST, () => {
-  console.log(`plumb-edgar v0.1.1 listening on http://${HOST}:${PORT} — paths: ${Object.keys(routes).join(", ")}`);
+  console.log(`plumb-edgar v${VERSION} listening on http://${HOST}:${PORT} — paths: /v1/filings, /edgar/v1/filings, /health, /edgar/health`);
 });
 
 for (const sig of ["SIGTERM", "SIGINT"]) {

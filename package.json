@@ -1,6 +1,6 @@
 {
   "name": "plumb-edgar",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Plumbline Edgar — verified SEC EDGAR regulatory filing monitor with SHA-256 evidence hashes.",
   "type": "module",
   "engines": {

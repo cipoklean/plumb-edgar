@@ -5,8 +5,9 @@ Deterministic SEC EDGAR regulatory-filing miner for the Telegraph Protocol (`REG
 > Turns natural-language company and filing-window queries into verified SEC EDGAR filing counts, titles, accession numbers, and canonical SEC Archives document URLs backed by SHA-256 evidence hashes.
 
 - **Intent:** `REGULATORY_FILING_MONITOR_GENERAL` (Telegraph Business & Commerce Mission `#266`)
-- **Live endpoint:** `https://hermes-node.tail007e79.ts.net/edgar`
-- **Miner specification:** `miners/plumbline-edgar.yaml`
+- **Registration:** `Reg #6392` / `plumbline-edgar` — validation **pending (queued)**, not yet routable
+- **Source release:** v0.1.2 in this repository (17 Dec 2026 UTC) — versioned separately from any running deployment; running endpoint health: `https://hermes-node.tail007e79.ts.net/edgar/health`
+- **Miner specification:** `miners/plumbline-edgar.yaml` — pinned at `https://raw.githubusercontent.com/cipoklean/plumb-edgar/5ecb97879c7f821f43b0fe8a393f424cc37b3529/miners/plumbline-edgar.yaml`
 
 ---
 
@@ -52,7 +53,7 @@ Canonical Telegraph v3 JSON response:
 1. **Install / Requirements:** Node.js `>=20` (zero external npm runtime dependencies).
 2. **Run unit tests:**
    ```bash
-   npm test
+   node --test test/*.test.mjs
    ```
 3. **Start locally:**
    ```bash
@@ -81,9 +82,11 @@ Canonical Telegraph v3 JSON response:
 ## Engineering Highlights (Verified)
 
 - **Zero external runtime dependencies:** Pure Node.js >=20 ESM (`node:http`, `node:crypto`, native `fetch`).
-- **Unit tests:** `9/9` passing (`npm test`).
-- **Live SEC EDGAR latency:** `Apple Inc.` (`10-Q in 2025`, 3 filings) returned in `~258ms`; `TSMC` (`20-F in 2025`, 1 filing) returned in `~168ms` with exact 1:1 `filings` / `urls` alignment.
-- **Full archive support:** Automatically follows `filings.files[]` when a requested window predates `filings.recent`.
+- **Unit tests:** `32/32` passing (`node --test test/*.test.mjs`) on the v0.1.2 source release.
+- **Unsupported period grammar:** reporting fiscal years (`FY2024`) and open-ended `before` windows are explicit refusals, never guesses — fiscal windows require historical issuer evidence this service does not carry.
+- **Error contract:** handled failures return HTTP 200 with `signal_status: "error"` plus a machine `status` (`unresolved` / `unavailable`); transport-level failures (unknown path, unsupported method) use real HTTP status codes (404/405).
+- **Live SEC EDGAR latency (historical measurement, not re-verified on the v0.1.2 release):** `Apple Inc.` (`10-Q in 2025`, 3 filings) returned in `~258ms`; `TSMC` (`20-F in 2025`, 1 filing) returned in `~168ms` with exact 1:1 `filings` / `urls` alignment.
+- **Full archive support:** Automatically follows every archive whose manifest date range overlaps the request.
 
 ---
 
@@ -107,7 +110,7 @@ plumb-edgar/
 ## Local Development & Verification
 
 ```bash
-npm test
+node --test test/*.test.mjs
 python3 -c 'import yaml; yaml.safe_load(open("miners/plumbline-edgar.yaml"))'
 node --check src/edgar.mjs src/server.mjs
 ```
