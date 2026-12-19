@@ -6,7 +6,7 @@ Deterministic SEC EDGAR regulatory-filing miner for the Telegraph Protocol (`REG
 
 - **Intent:** `REGULATORY_FILING_MONITOR_GENERAL` (Telegraph Business & Commerce Mission `#266`)
 - **Registration:** `Reg #6392` / `plumbline-edgar` — validation **pending (queued)**, not yet routable
-- **Source release:** v0.1.2 in this repository (17 Dec 2026 UTC) — versioned separately from any running deployment; running endpoint health: `https://hermes-node.tail007e79.ts.net/edgar/health`
+- **Source release:** v0.1.3 in this repository — versioned separately from any running deployment; running endpoint health: `https://hermes-node.tail007e79.ts.net/edgar/health`
 - **Miner specification:** `miners/plumbline-edgar.yaml` — pinned at `https://raw.githubusercontent.com/cipoklean/plumb-edgar/5ecb97879c7f821f43b0fe8a393f424cc37b3529/miners/plumbline-edgar.yaml`
 
 ---
@@ -25,8 +25,12 @@ Caller / Telegraph Devnode (entity, period)
         ▼
 GET|POST /v1/filings  (src/server.mjs — privacy-safe stats & error codes)
         │
-        ├─► parsePeriod(period)          -> inclusive UTC [startDate, endDate] + optional form filter
-        ├─► resolveEntity(entity)        -> official SEC company_tickers.json + aliases -> 10-digit CIK
+        ├─► parsePeriod(period)          -> tolerant grammar: natural dates, ranges, fiscal years,
+        │                                  reporting-period phrases, recency words; unrecognized text
+        │                                  degrades to a disclosed last-12-months window, never a refusal
+        ├─► resolveEntity(entity)        -> tiered: CIK -> alias -> ticker -> exact name ->
+        │                                  SEC entity search -> normalized -> prefix -> words ->
+        │                                  full-text mention search (efts), every match disclosed
         ├─► fetchSubmissions(CIK)        -> 5 req/s limiter + coalescing + 15m cache + 429/503 backoff
         │     └─► filings.files[]        -> automatically traverses historical archives when startDate precedes recent
         │
@@ -44,7 +48,7 @@ Canonical Telegraph v3 JSON response:
 | `src/edgar.mjs` | SEC Fair Access rate limiter (5 req/s), request coalescing, bounded TTL cache, entity-to-CIK resolver, period & amendment-aware form parser, archive traversal, SHA-256 evidence hashing |
 | `src/server.mjs` | Zero-dependency HTTP server (`GET`/`POST /v1/filings`, `/health`) with `X-Miner-Status` header and privacy-safe `/health` error codes |
 | `miners/plumbline-edgar.yaml` | Telegraph v1 miner spec declaring direct `mapping: "code"` input/output bindings for `REGULATORY_FILING_MONITOR_GENERAL` |
-| `test/unit.test.mjs` | Unit tests covering period shapes, amendment filtering, columnar parsing, deduplication, YAML schema, and `/health` privacy |
+| `test/unit.test.mjs` | Unit tests covering every period grammar family, resolution tiers, fiscal evidence paths, mention mode, amendment filtering, columnar parsing, deduplication, journal behaviour, YAML schema, and `/health` privacy |
 
 ---
 
@@ -72,7 +76,7 @@ Canonical Telegraph v3 JSON response:
 
 ## Safety, Privacy & Guardrails
 
-1. **No fabricated zeros:** Unresolved companies, unparseable periods (`status: "unresolved"`, HTTP 400 logic), and SEC upstream failures (`status: "unavailable"`, HTTP 502 logic) are never returned as a verified `0` filing count.
+1. **No fabricated counts:** a missing entity (`status: "unresolved"`) and SEC upstream failures (`status: "unavailable"`) are errors, never returned as a verified `0` filing count. Every well-formed entity+period pair is answered truthfully: unrecognized period text is answered over a disclosed last-12-months default window (`period_basis: "default_last_12_months"`), never silently and never refused; unknown entity names fall back to SEC full-text mention search with `entity_match: "full_text_mention"` and `cik: null`.
 2. **SEC Fair Access compliance:** Sends an identifiable `SEC_USER_AGENT` header and enforces a hard 5 req/s rate limit with exponential backoff on HTTP 429/503 and bounded caching.
 3. **Public `/health` privacy:** `/health` excludes itself from request counters and records only enumerated error codes (`E_BAD_INPUT`, `E_UPSTREAM`, `E_INTERNAL`), never raw caller queries or free-text error strings.
 4. **Scope boundary:** Covers SEC EDGAR registrants only; does not scrape non-SEC foreign registries or fabricate answers for private non-reporting entities.
@@ -82,8 +86,10 @@ Canonical Telegraph v3 JSON response:
 ## Engineering Highlights (Verified)
 
 - **Zero external runtime dependencies:** Pure Node.js >=20 ESM (`node:http`, `node:crypto`, native `fetch`).
-- **Unit tests:** `32/32` passing (`node --test test/*.test.mjs`) on the v0.1.2 source release.
-- **Unsupported period grammar:** reporting fiscal years (`FY2024`) and open-ended `before` windows are explicit refusals, never guesses — fiscal windows require historical issuer evidence this service does not carry.
+- **Unit tests:** `59/59` passing (`node --test test/*.test.mjs`) on the v0.1.3 source.
+- **Fiscal years from issuer evidence:** `FY 2025` / `fiscal year 2025` resolve through SEC XBRL `dei` facts (`fy`/`fp` per periodic report) joined with submission report dates, falling back to the issuer profile `fiscalYearEnd` as a disclosed estimate (`period_basis: "fiscal_year_profile_estimate"`, confidence 0.7) — never a calendar-year substitution.
+- **Reporting-period phrases:** `fiscal year ended December 31, 2019`, `quarter ended March 31, 2020` select filings whose SEC `reportDate` equals that date, restricted to periodic-report forms when no form filter is given (`period_basis: "report_period_end"`).
+- **Opt-in private request journal:** when the operator sets `REQUEST_JOURNAL_PATH`, one JSON line per `/v1` request (entity/period/result/count/basis/latency) is appended locally, mode 0600 with a single 5 MB rotation; never exposed over HTTP or `/health`, and journal failures never affect requests.
 - **Error contract:** handled failures return HTTP 200 with `signal_status: "error"` plus a machine `status` (`unresolved` / `unavailable`); transport-level failures (unknown path, unsupported method) use real HTTP status codes (404/405).
 - **Live SEC EDGAR latency (historical measurement, not re-verified on the v0.1.2 release):** `Apple Inc.` (`10-Q in 2025`, 3 filings) returned in `~258ms`; `TSMC` (`20-F in 2025`, 1 filing) returned in `~168ms` with exact 1:1 `filings` / `urls` alignment.
 - **Full archive support:** Automatically follows every archive whose manifest date range overlaps the request.
@@ -100,6 +106,7 @@ plumb-edgar/
 │   └── plumbline-edgar.yaml
 ├── src/
 │   ├── edgar.mjs
+│   ├── journal.mjs
 │   └── server.mjs
 └── test/
     └── unit.test.mjs

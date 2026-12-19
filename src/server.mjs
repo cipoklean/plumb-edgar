@@ -8,11 +8,12 @@
 import http from "node:http";
 import { randomUUID } from "node:crypto";
 import { lookupFilings, DEADLINE_MS } from "./edgar.mjs";
+import { journalWrite } from "./journal.mjs";
 
 const PORT = Number(process.env.PORT || 8715);
 const HOST = process.env.HOST || "127.0.0.1";
 const STARTED_AT = new Date().toISOString();
-const VERSION = "0.1.2";
+const VERSION = "0.1.3";
 
 const stats = {
   requests: 0,
@@ -147,8 +148,8 @@ async function filingsHandler(params, deadlineAt) {
   // Wrong-typed JSON values are client errors, never silently coerced.
   if (entity != null && typeof entity !== "string") throw bad("entity must be a string");
   if (period != null && typeof period !== "string") throw bad("period must be a string");
-  if (entity == null || entity === "" || period == null || period === "") {
-    throw bad("missing required parameters: entity and period");
+  if (entity == null || entity === "") {
+    throw bad("missing required parameter: entity");
   }
   let lim = 50;
   if (limit != null) {
@@ -201,8 +202,18 @@ const server = http.createServer(async (req, res) => {
   }
 
   let presence = {};
+  let rawForJournal = {
+    entity: url.searchParams.get("entity"),
+    period: url.searchParams.get("period"),
+    limit: url.searchParams.get("limit"),
+  };
   try {
     const body = req.method === "POST" ? await readBody(req, deadlineAt) : null;
+    if (body) {
+      for (const k of ["entity", "period", "limit"]) {
+        if (body[k] != null && typeof body[k] === "string") rawForJournal[k] = body[k];
+      }
+    }
     const params = {
       entity: pickParam("entity", body, url.searchParams),
       period: pickParam("period", body, url.searchParams),
@@ -215,6 +226,23 @@ const server = http.createServer(async (req, res) => {
     out.served_by = "plumb-edgar";
     out.latency_ms = ms;
     recordStat(pathname, true, ms, null, presence);
+    journalWrite({
+      ts: new Date().toISOString(),
+      id: randomUUID(),
+      path: pathname,
+      method: req.method,
+      entity: params.entity ?? null,
+      period: params.period ?? null,
+      limit: params.limit ?? null,
+      result: "ok",
+      ms,
+      filing_count: out.filing_count ?? null,
+      cik: out.cik ?? null,
+      entity_match: out.entity_match ?? null,
+      period_basis: out.period_basis ?? null,
+      period_start: out.period_start ?? null,
+      period_end: out.period_end ?? null,
+    });
     res.writeHead(200, {
       "content-type": "application/json",
       "x-miner-status": minerStatusFor(out, null),
@@ -223,6 +251,18 @@ const server = http.createServer(async (req, res) => {
   } catch (e) {
     const ms = Date.now() - started;
     recordStat(pathname, false, ms, errorCodeFor(e), presence);
+    journalWrite({
+      ts: new Date().toISOString(),
+      id: randomUUID(),
+      path: pathname,
+      method: req.method,
+      entity: rawForJournal.entity,
+      period: rawForJournal.period,
+      limit: rawForJournal.limit,
+      result: "error",
+      error: String(e?.message || e).slice(0, 300),
+      ms,
+    });
     res.writeHead(200, {
       "content-type": "application/json",
       "x-miner-status": minerStatusFor(null, e),
