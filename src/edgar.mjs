@@ -8,8 +8,10 @@
 
 import { createHash } from "node:crypto";
 
+export const VERSION = "0.1.4";
+
 export const SEC_UA =
-  process.env.SEC_USER_AGENT || "PlumblineEdgar/0.1.3 (aghaziedavid@gmail.com)";
+  process.env.SEC_USER_AGENT || `PlumblineEdgar/${VERSION} (aghaziedavid@gmail.com)`;
 
 const COMPANY_TICKERS_URL = "https://www.sec.gov/files/company_tickers.json";
 const SUBMISSIONS_URL = (cik10) => `https://data.sec.gov/submissions/CIK${cik10}.json`;
@@ -254,6 +256,18 @@ export async function resolveEntity(entityRaw, { deadlineAt } = {}) {
   // Pre-clean: strip surrounding quotes.
   entity = entity.replace(/^["'`]+|["'`]+$/g, "").trim();
 
+  const entityNotes = [];
+
+  // A.2 — exchange/ticker decorations as the WHOLE entity: peel to the bare
+  // ticker and let the ticker tier resolve it. "NASDAQ:AAPL", "ticker: MSFT",
+  // Bloomberg-style "AAPL US" / "AAPL US Equity".
+  {
+    const dm =
+      entity.match(/^(?:nasdaq|nyse|nysearca|nyse\s+american|amex|otc|otcqx|otcqb|ticker|symbol)\s*[:\s]\s*([A-Za-z][A-Za-z.\-]{0,5})$/i) ||
+      entity.match(/^([A-Za-z][A-Za-z.\-]{0,5})\s+(?:US|UN|UW|UQ)(?:\s+Equity)?$/);
+    if (dm) entity = dm[1];
+  }
+
   // Pull a parenthetical ticker/CIK: "SAP SE (SAP)", "(NASDAQ: AAPL)", "(CIK 320193)".
   let parenTicker = null;
   let parenCik = null;
@@ -286,6 +300,41 @@ export async function resolveEntity(entityRaw, { deadlineAt } = {}) {
   }
   if (!entity) throw httpError(400, `entity '${entityRaw}' is only a form mention`, { status: "unresolved" });
 
+  // A.1 — an explicit CIK anywhere in the string wins: "Visa Inc. V CIK
+  // 0001403161", "SEC registrant 0000320193", "1403161". Never guessed from
+  // other digits: the CIK must be labelled, zero-padded to 10 digits, or the
+  // entire entity. A stated CIK that does not exist at SEC falls back to
+  // resolving the remaining text, disclosed.
+  {
+    const cm =
+      entity.match(/\bCIK\b[\s:#.-]*0*(\d{1,10})\b/i) ||
+      entity.match(/\b(0\d{9})\b/) ||
+      (/^\d{1,10}$/.test(entity) ? [entity, entity] : null);
+    if (cm) {
+      const cik10 = String(cm[1]).padStart(10, "0");
+      const sub = await fetchSubmissions(cik10, deadlineAt).then(
+        (s) => s,
+        (e) => (e?.http === 404 ? null : Promise.reject(e))
+      );
+      if (sub) {
+        return {
+          cik10,
+          name: sub.name || `CIK ${cik10}`,
+          tickers: Array.isArray(sub.tickers) ? sub.tickers : [],
+          forms,
+          entityMatch: "cik",
+          alternatives: [],
+          requestedEntity,
+          notes: entityNotes,
+        };
+      }
+      entityNotes.push(`stated CIK ${cik10} was not found at SEC; resolving the remaining name text instead`);
+      entity = entity.replace(cm[0], " ").replace(/\s+/g, " ").trim();
+      if (!entity) throw httpError(400, `entity '${entityRaw}' is only a CIK mention that does not exist at SEC`, { status: "unresolved" });
+    }
+  }
+
+
   const finish = async (cik10, fallbackName, tickerList, entityMatch, altPool) => {
     const sub = await fetchSubmissions(cik10, deadlineAt);
     const alternatives = buildAlternatives(altPool || [], cik10);
@@ -297,6 +346,7 @@ export async function resolveEntity(entityRaw, { deadlineAt } = {}) {
       entityMatch,
       alternatives,
       requestedEntity,
+      notes: entityNotes,
     };
   };
 
@@ -369,6 +419,38 @@ export async function resolveEntity(entityRaw, { deadlineAt } = {}) {
       const restAsRecs = hits.slice(1).map((h) => ({ cik10: h.cik10, title: h.name, ticker: null }));
       return finish(first.cik10, first.name, [], "sec_entity_search",
         buildAltPool(restAsRecs, lowerTierCandidates(index, entity, 5, first.cik10)));
+    }
+  }
+
+  // A.3 — name followed by a trailing upper-case ticker ("NVIDIA Corporation
+  // NVDA", "Berkshire Hathaway Inc. BRK.B"). Only reached when the full
+  // string did not resolve through the exact tiers above. Accept when the
+  // remainder resolves to a registrant whose ticker list carries the token
+  // ('.' and '-' treated as equal); else, when the remainder does not
+  // resolve at all, accept the ticker if its registrant name starts with the
+  // remainder's first word.
+  {
+    const tm = entity.match(/^(.+\S)\s+([A-Za-z][A-Za-z.\-]{0,5})$/);
+    const NOT_A_TICKER = /^(?:INC|CORP|CO|LTD|LLC|LLP|LP|PLC|SA|AG|NV|SE|ADR|ADS|ETF|USA|US|UK|REIT|TRUST|FUND|GROUP|HOLDINGS?)\.?$/;
+    if (tm && /[A-Z]/.test(tm[2]) && tm[2] === tm[2].toUpperCase() && !NOT_A_TICKER.test(tm[2])) {
+      const rest = tm[1].trim();
+      const tok = tm[2];
+      const tokNorm = tok.replace(/-/g, ".").toUpperCase();
+      const tickerEq = (a) => String(a || "").replace(/-/g, ".").toUpperCase() === tokNorm;
+      // The remainder is a probe: its own failure must never fail this entity.
+      const restEnt = await resolveEntity(rest, { deadlineAt }).catch(() => null);
+      if (restEnt) {
+        if ((restEnt.tickers || []).some(tickerEq)) {
+          return finish(restEnt.cik10, restEnt.name, restEnt.tickers, restEnt.entityMatch, []);
+        }
+      } else {
+        const firstWord = rest.split(/\s+/)[0].toLowerCase();
+        const hitsT = index.filter((r) => tickerEq(r.tickerUpper) && r.title.toLowerCase().startsWith(firstWord));
+        if (hitsT.length) {
+          return finish(hitsT[0].cik10, hitsT[0].title, hitsT[0].ticker ? [hitsT[0].ticker] : [], "ticker",
+            buildAltPool(hitsT.slice(1), [], hitsT[0].cik10));
+        }
+      }
     }
   }
 
@@ -797,7 +879,9 @@ function monthNum(name) {
  */
 export function parseDateExpr(s0) {
   const notes = [];
-  const s = String(s0 || "").trim().replace(/\s+/g, " ");
+  const s = String(s0 || "").trim().replace(/\s+/g, " ")
+    // decorated calendar years inside ranges: "calendar year 2024", "CY2025"
+    .replace(/^(?:calendar\s+year|cy|the\s+year|year)\s*((?:19|20)\d{2})$/i, "$1");
   if (!s) return null;
   let m;
 
@@ -848,6 +932,13 @@ export function parseDateExpr(s0) {
     const mo = monthNum(m[2]);
     return { kind: "month", start: toISO(y, mo, 1), end: toISO(y, mo, daysInMonth(y, mo)), notes };
   }
+  // Numeric month/year: 3/2025 (month first; never a range separator)
+  if ((m = s.match(/^(\d{1,2})\/((?:19|20)\d{2})$/))) {
+    const mo = Number(m[1]);
+    const y = Number(m[2]);
+    if (mo < 1 || mo > 12) return null;
+    return { kind: "month", start: toISO(y, mo, 1), end: toISO(y, mo, daysInMonth(y, mo)), notes };
+  }
   // ISO month: 2023-11
   if ((m = s.match(/^(\d{4})-(\d{2})$/))) {
     const y = Number(m[1]);
@@ -882,9 +973,20 @@ function endOfExpr(expr) {
   return expr ? expr.end : null;
 }
 
+// True when the digit at `offset` sits inside a slash list made only of the
+// insider form numbers 3, 4 and 5 ("3/4/5", "4/5") — not inside a date.
+function isInsiderSlashList(whole, offset) {
+  let a = offset;
+  let b = offset;
+  while (a > 0 && /[\d/]/.test(whole[a - 1])) a--;
+  while (b < whole.length && /[\d/]/.test(whole[b])) b++;
+  return /^[345](?:\/[345]){1,2}$/.test(whole.slice(a, b));
+}
+
 export function parsePeriod(periodRaw, nowDate = new Date()) {
   const raw = String(periodRaw ?? "").trim();
   const notes = [];
+  const extraForms = []; // form-class mappings — not recoverable from raw tokens
   const todayD = exactISO(nowDate.getUTCFullYear(), nowDate.getUTCMonth() + 1, nowDate.getUTCDate()) ||
     exactISO(2026, 1, 1);
 
@@ -895,7 +997,7 @@ export function parsePeriod(periodRaw, nowDate = new Date()) {
       ? `Period '${raw}' was not recognized as a date range; showing the last 12 months (${startDate} to ${endDate})`
       : `No period given; showing the last 12 months (${startDate} to ${endDate})`;
     return {
-      startDate, endDate, forms: extractForms(raw).forms, basis: "default_last_12_months",
+      startDate, endDate, forms: [...new Set([...extractForms(raw).forms, ...extraForms])], basis: "default_last_12_months",
       notes: [...notes, ...(extraNote ? [extraNote] : []), note],
       raw, latest: false, reportPeriodEnd: null, reportKind: null,
       fiscalYear: null, fiscalQuarter: null, singleDay: false,
@@ -907,16 +1009,59 @@ export function parsePeriod(periodRaw, nowDate = new Date()) {
   // 1) Terminal punctuation is sentence decoration, never grammar.
   let s = raw.replace(/[.,;!?]+\s*$/, "").replace(/\s+/g, " ").trim();
 
+  // 1b) Shorthand normalisation (before any form token is read):
+  //     "3 months ended ..." is a reporting period, never Form 3;
+  //     FY24 / FY'24 -> FY2024; 2025-Q2, 2025Q2, 2Q25, 2Q 2025, Q2'25 -> Q2 2025.
+  s = s
+    .replace(/\b(3|6|9|12)(?=\s+months\s+end(?:ed|ing)\b)/gi, (d) => ({ 3: "three", 6: "six", 9: "nine", 12: "twelve" })[d])
+    .replace(/\bFY\s*'?(\d{2})\b(?![-/])/gi, "FY20$1")
+    .replace(/\b((?:19|20)\d{2})-?Q([1-4])\b/gi, "Q$2 $1")
+    .replace(/\b([1-4])Q\s?'?((?:19|20)\d{2})\b/gi, "Q$1 $2")
+    .replace(/\b([1-4])Q\s?'?(\d{2})\b/gi, "Q$1 20$2")
+    .replace(/\bQ([1-4])\s?'(\d{2})\b/gi, "Q$1 20$2");
+
   // 2) Mask rolling windows BEFORE form tokens: the digit in "last 4 days"
   //    can never be read as Form 4. "last N quarters" = 3N months rolling.
+  const NUMBER_WORDS = { a: 1, an: 1, one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10, eleven: 11, twelve: 12 };
   const rollings = [];
   s = s.replace(
-    /\b(?:last|past)\s+(\d+|a|an|one)\s+(day|days|week|weeks|month|months|year|years|quarter|quarters)\b/gi,
-    (mm, n, unit) => {
-      rollings.push({ n: /^\d+$/.test(n) ? Number(n) : 1, unit: unit.toLowerCase().replace(/s$/, "") });
+    /\b((?:(?:over|in)\s+the\s+)?(?:last|past|previous|trailing)\s+)?(\d+|a|an|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)\s+(day|days|week|weeks|month|months|year|years|quarter|quarters)\b(?!\s+(?:of|end(?:ed|ing))\b)/gi,
+    (mm, prefix, n, unit) => {
+      // Without a last/past/previous/trailing prefix, a 4+ digit number is a
+      // calendar year ("2024 year", "2025 quarter 2"), never a window length.
+      if (!prefix && /^\d{4,}$/.test(n)) return mm;
+      rollings.push({ n: /^\d+$/.test(n) ? Number(n) : NUMBER_WORDS[n.toLowerCase()] || 1, unit: unit.toLowerCase().replace(/s$/, "") });
       return " ";
     }
   );
+  // Trailing-twelve-months words are exactly the rolling last-12-months window.
+  s = s.replace(/\b(?:ttm|ltm|trailing\s+twelve\s+months|trailing\s+12\s+months|trailing\s+year)\b/gi, () => {
+    rollings.push({ n: 12, unit: "month" });
+    return " ";
+  });
+  // Year-scoped YTD: current year -> Jan 1..today; a past year -> the full
+  // year, disclosed. Bare YTD is unaffected (masked below as today).
+  {
+    const ym = s.match(/^(?:(?:((?:19|20)\d{2})\s+)?(?:ytd|year[-\s]to[-\s]date)|(?:ytd|year[-\s]to[-\s]date)\s+((?:19|20)\d{2}))$/i);
+    const yy = ym && Number(ym[1] || ym[2]);
+    if (ym && yy) {
+      const cy = Number(todayD.slice(0, 4));
+      // finish() is not yet in scope here — build the same shape literally.
+      const literal = (startDate, endDate) => ({
+        startDate, endDate, forms: [], notes, raw,
+        latest: false, reportPeriodEnd: null, reportKind: null,
+        fiscalYear: null, fiscalQuarter: null, singleDay: false,
+        basis: "calendar_filing_date",
+      });
+      if (yy === cy) {
+        return literal(toISO(yy, 1, 1), todayD);
+      }
+      if (yy < cy) {
+        notes.push(`YTD for past year ${yy} read as the full year ${yy}`);
+        return literal(toISO(yy, 1, 1), toISO(yy, 12, 31));
+      }
+    }
+  }
   let ytd = false;
   s = s.replace(/\b(?:ytd|year[-\s]to[-\s]date)\b/gi, () => {
     ytd = true;
@@ -938,11 +1083,59 @@ export function parsePeriod(periodRaw, nowDate = new Date()) {
     if (/^[345]$/.test(mm)) {
       const before = whole.slice(Math.max(0, offset - 14), offset);
       if (new RegExp(`(?:${MONTH_RE})\\.?\\s*$`, "i").test(before)) return mm;
+      const after = whole.slice(offset + mm.length, offset + mm.length + 8);
+      if (/^\s*\/\d/.test(after) || /\d?\/$/.test(before.replace(/\s+$/, ""))) {
+        // "3/4/5" (only insider form numbers) is a form list; any other
+        // slash-adjacent digit belongs to a date ("3/2025", "3/4/2025").
+        if (!isInsiderSlashList(whole, offset)) return mm;
+      }
     }
     forms.push(canonicalForm(mm));
     return " ";
   });
+  // B.7 — form-class words apply only when no explicit form token was found:
+  // they add the mapped form filter and are removed so the rest parses
+  // normally. Longest phrases first so "annual report" beats bare "annual".
+  if (!forms.length) {
+    const CLASS_MAP = [
+      [/\bannual\s+(?:reports?|filings?)\b/i, ["10-K", "20-F", "40-F"], "annual report"],
+      [/\bannual\b/i, ["10-K", "20-F", "40-F"], "annual"],
+      [/\bquarterly\s+(?:reports?|filings?)\b/i, ["10-Q"], "quarterly report"],
+      [/\bquarterly\b/i, ["10-Q"], "quarterly"],
+      [/\bcurrent\s+reports?\b/i, ["8-K", "6-K"], "current report"],
+      [/\bproxy\s+statements?\b/i, ["DEF 14A"], "proxy statement"],
+      [/\bproxy\b/i, ["DEF 14A"], "proxy"],
+      [/\binsider\s+(?:transactions?|trading|filings?|forms?)\b/i, ["3", "4", "5"], "insider filings"],
+    ];
+    for (const [re, mapped, label] of CLASS_MAP) {
+      const cm = s.match(re);
+      if (cm) {
+        forms.push(...mapped);
+        extraForms.push(...mapped);
+        notes.push(`'${cm[0]}' read as forms ${mapped.join(", ")}`);
+        s = s.replace(re, " ");
+        break;
+      }
+    }
+  }
   const formFilter = [...new Set(forms)];
+
+  // B.2 — form-list connectors: with at least one form extracted, leftover
+  // list punctuation and connector words at the boundaries are filler, never
+  // grammar. Mid-string words are untouched, so "between X and Y" and
+  // "X and Y" ranges survive — the peeling only ever eats the edges.
+  if (formFilter.length) {
+    s = s.replace(/[,;&+()]/g, " ")
+      .replace(/(?:^|\s)\/|\/(?=\s|$)/g, " ") // "10-K/10-Q" list slashes — never digit-flanked date slashes
+      .replace(/\s+/g, " ").trim();
+    const LEAD_CONN = /^(?:(?:and|or|plus|both|all|any|forms|form\s+types)(?:\s+|$))/i;
+    const TAIL_CONN = /(?:\s+|^)(?:and|or|plus|both|all|any|forms|form\s+types)$/i;
+    for (;;) {
+      const next = s.replace(LEAD_CONN, "").replace(TAIL_CONN, "").trim();
+      if (next === s) break;
+      s = next;
+    }
+  }
 
   // Recency words are checked on the pre-peel string as well: the tail
   // filler strip would otherwise eat the "filing" in "last filing".
@@ -972,9 +1165,32 @@ export function parsePeriod(periodRaw, nowDate = new Date()) {
   if (rollingActive && s !== "") return defaultResult("conflicting windows: rolling window combined with absolute dates");
 
   // --- recency words -------------------------------------------------------
+  // B.8 — "last fiscal year/quarter" reads as the most recently filed
+  // annual/quarterly report, not a calendar window. ("last year"/"last
+  // quarter" without the word "fiscal" keep their calendar meaning below.)
+  if (!rollingActive) {
+    const fm = s.match(/^(?:the\s+)?(?:last|latest|most\s+recent|current|previous)\s+fiscal\s+(year|quarter)$/i);
+    if (fm) {
+      const annual = fm[1].toLowerCase() === "year";
+      const mapped = annual ? ["10-K", "20-F", "40-F"] : ["10-Q"];
+      const useForms = formFilter.length ? formFilter : mapped;
+      if (!formFilter.length) notes.push(annual ? "read as the most recently filed annual report" : "read as the most recently filed quarterly report");
+      return finish({
+        startDate: subYearsISO(todayD, 1), endDate: todayD, basis: "latest", latest: true,
+        forms: useForms,
+      });
+    }
+  }
   const RECENCY_RE = /^(?:latest|newest|most\s+recent(?:\s+filing)?|last\s+filing|current|most\s+recently\s+filed)$/i;
   if ((RECENCY_RE.test(s || "") || RECENCY_RE.test(prePeel || "")) && !rollingActive) {
     return finish({ startDate: subYearsISO(todayD, 1), endDate: todayD, basis: "latest", latest: true });
+  }
+  // B.3 — a recency word plus a form filter: "last 10-K" == "latest 10-K".
+  if (formFilter.length && !rollingActive) {
+    const REC_FORM_RE = /^(?:the\s+)?(?:last|latest|newest|most\s+recent|current|previous)$/i;
+    if (REC_FORM_RE.test(s || "") || REC_FORM_RE.test(prePeel || "")) {
+      return finish({ startDate: subYearsISO(todayD, 1), endDate: todayD, basis: "latest", latest: true });
+    }
   }
 
   // --- reporting-period phrases -------------------------------------------
@@ -998,6 +1214,9 @@ export function parsePeriod(periodRaw, nowDate = new Date()) {
       [/^fye\.?\s+(.+)$/i, "annual"],
       [/^quarter\s+end(?:ed|ing)\s+(.+)$/i, "quarter"],
       [/^period\s+end(?:ed|ing)\s+(.+)$/i, "period"],
+      [/^(?:the\s+)?three\s+months\s+end(?:ed|ing)\s+(.+)$/i, "quarter"],
+      [/^(?:the\s+)?twelve\s+months\s+end(?:ed|ing)\s+(.+)$/i, "annual"],
+      [/^(?:the\s+)?(?:six|nine)\s+months\s+end(?:ed|ing)\s+(.+)$/i, "period"],
     ];
     for (const [re, rk] of attempts) {
       const r = tryKind(re, rk);
@@ -1026,13 +1245,56 @@ export function parsePeriod(periodRaw, nowDate = new Date()) {
     }
   }
 
+  // --- decorated calendar years: CY2025, calendar 2025, full year 2025, ... --
+  {
+    const m = s.match(/^(?:(?:cy|calendar(?:\s+year)?|year|the\s+year|in\s+the\s+year|full\s+year)\s+|cy)((?:19|20)\d{2})$/i);
+    if (m) {
+      const y = Number(m[1]);
+      return finish({ startDate: toISO(y, 1, 1), endDate: toISO(y, 12, 31) });
+    }
+  }
+
+  // --- quarter spans and first-N quarters: Q1-Q3 2025, first three quarters of 2025
+  {
+    let m = s.match(/^q([1-4])\s*(?:[-–—]|to)\s*q([1-4])\s+((?:19|20)\d{2})$/i);
+    if (m) {
+      const qa = Number(m[1]);
+      const qb = Number(m[2]);
+      const y = Number(m[3]);
+      const mStart = (qa - 1) * 3 + 1;
+      const mEnd = (qb - 1) * 3 + 3;
+      return finish({ startDate: toISO(y, mStart, 1), endDate: toISO(y, mEnd, daysInMonth(y, mEnd)) });
+    }
+    m = s.match(/^first\s+(two|three)\s+quarters\s+of\s+((?:19|20)\d{2})$/i);
+    if (m) {
+      const qb = m[1].toLowerCase() === "two" ? 2 : 3;
+      const y = Number(m[2]);
+      const mEnd = (qb - 1) * 3 + 3;
+      return finish({ startDate: toISO(y, 1, 1), endDate: toISO(y, mEnd, daysInMonth(y, mEnd)) });
+    }
+  }
+
+  // --- month ranges sharing one year: Jan-Mar 2025, January to March 2025 ----
+  {
+    const m = s.match(new RegExp(`^(${MONTH_RE})\\.?\\s*(?:[-–—]|to)\\s*(${MONTH_RE})\\.?,?\\s+((?:19|20)\\d{2})$`, "i"));
+    if (m) {
+      const y = Number(m[3]);
+      const ma = monthNum(m[1]);
+      const mb = monthNum(m[2]);
+      if (ma && mb) {
+        return finish({ startDate: toISO(y, ma, 1), endDate: toISO(y, mb, daysInMonth(y, mb)) });
+      }
+    }
+  }
+
   // --- halves ---------------------------------------------------------------
   {
-    let m = s.match(/^h([12])\s*((?:19|20)\d{2})$/i) || s.match(/^((?:19|20)\d{2})\s*h([12])$/i);
+    let m = s.match(/^h([12])\s*((?:19|20)\d{2})$/i) || s.match(/^((?:19|20)\d{2})\s*h([12])$/i) || s.match(/^([12])h\s*((?:19|20)\d{2})$/i);
     let half = null;
     let y = null;
     if (m) {
       if (/^h/i.test(m[0])) { half = Number(m[1]); y = Number(m[2]); }
+      else if (/^\dh/i.test(m[0])) { half = Number(m[1]); y = Number(m[2]); }
       else { y = Number(m[1]); half = Number(m[2]); }
     } else if ((m = s.match(/^(first|second)\s+half(?:\s+of)?\s+((?:19|20)\d{2})$/i))) {
       half = m[1].toLowerCase() === "first" ? 1 : 2;
@@ -1112,7 +1374,7 @@ export function parsePeriod(periodRaw, nowDate = new Date()) {
   }
 
   // --- all-time words ---------------------------------------------------------
-  if (/^(?:all|all[-\s]time|ever|to\s+date|historical|everything)$/i.test(s)) {
+  if (/^(?:all|all[-\s]time|ever|to\s+date|historical|everything|since\s+ipo|since\s+inception|since\s+listing|lifetime|entire\s+history|all\s+filings|full\s+history)$/i.test(s)) {
     return finish({ startDate: "1993-01-01", endDate: todayD });
   }
 
@@ -1136,8 +1398,88 @@ export function parsePeriod(periodRaw, nowDate = new Date()) {
         return finish({ startDate: endDate, endDate: startDate, notes: [...notes, "inverted range normalized"] });
       }
     }
+    // slash-date ranges joined by a bare hyphen: 01/01/2025-12/31/2025
+    const sdh = s.match(/^(\d{1,2}\/\d{1,2}\/\d{4})\s*[-–—]\s*(\d{1,2}\/\d{1,2}\/\d{4})$/);
+    if (sdh) {
+      const a = parseDateExpr(sdh[1]);
+      const b = parseDateExpr(sdh[2]);
+      if (a && b) {
+        notes.push(...(a.notes || []), ...(b.notes || []));
+        const startDate = a.start;
+        const endDate = b.end;
+        if (startDate <= endDate) return finish({ startDate, endDate });
+        return finish({ startDate: endDate, endDate: startDate, notes: [...notes, "inverted range normalized"] });
+      }
+    }
+    // dotted/ellipsis separators: 2023-01-01..2023-12-31, 2022..2024
+    const dots = s.match(/^(.+?)\s*(?:\.{2,3}|…)\s*(.+)$/);
+    if (dots) {
+      const a = parseDateExpr(dots[1]);
+      const b = parseDateExpr(dots[2]);
+      if (a && b) {
+        notes.push(...(a.notes || []), ...(b.notes || []));
+        const startDate = a.start;
+        const endDate = b.end;
+        if (startDate <= endDate) return finish({ startDate, endDate });
+        return finish({ startDate: endDate, endDate: startDate, notes: [...notes, "inverted range normalized"] });
+      }
+    }
+    // slash separator: 2023-01-01/2023-12-31 — but a single date containing
+    // slashes (11/22/2023, 2023/11/22, 3/2025) is never split.
+    if (s.includes("/") && !parseDateExpr(s)) {
+      const sl = s.match(/^([^/]+?)\s*\/\s*([^/]+)$/);
+      if (sl) {
+        const a = parseDateExpr(sl[1]);
+        const b = parseDateExpr(sl[2]);
+        if (a && b) {
+          notes.push(...(a.notes || []), ...(b.notes || []));
+          const startDate = a.start;
+          const endDate = b.end;
+          if (startDate <= endDate) return finish({ startDate, endDate });
+          return finish({ startDate: endDate, endDate: startDate, notes: [...notes, "inverted range normalized"] });
+        }
+      }
+    }
   }
 
+
+  // --- as of / as at: the 12 months ending on that date ----------------------
+  {
+    const m = s.match(/^as\s+(?:of|at)\s+(.+)$/i);
+    if (m) {
+      const expr = parseDateExpr(m[1].replace(/[.,;!?]+\s*$/, "").trim());
+      if (!expr) return defaultResult(`unrecognized date in '${m[0]}'`);
+      notes.push(...(expr.notes || []));
+      const endDate = expr.end;
+      notes.push(`interpreted 'as of ${m[1].trim()}' as the 12 months ending ${endDate}`);
+      return finish({ startDate: subYearsISO(endDate, 1), endDate });
+    }
+  }
+
+  // --- week of / week ending / month of ---------------------------------------
+  {
+    let m = s.match(/^week\s+of\s+(.+)$/i);
+    if (m) {
+      const expr = parseDateExpr(m[1].replace(/[.,;!?]+\s*$/, "").trim());
+      if (!expr) return defaultResult(`unrecognized date in '${m[0]}'`);
+      notes.push(...(expr.notes || []));
+      return finish({ startDate: expr.start, endDate: addDaysISO(expr.start, 6) });
+    }
+    m = s.match(/^week\s+ending\s+(.+)$/i);
+    if (m) {
+      const expr = parseDateExpr(m[1].replace(/[.,;!?]+\s*$/, "").trim());
+      if (!expr) return defaultResult(`unrecognized date in '${m[0]}'`);
+      notes.push(...(expr.notes || []));
+      return finish({ startDate: addDaysISO(expr.end, -6), endDate: expr.end });
+    }
+    m = s.match(/^month\s+of\s+(.+)$/i);
+    if (m) {
+      const expr = parseDateExpr(m[1].replace(/[.,;!?]+\s*$/, "").trim());
+      if (!expr) return defaultResult(`unrecognized date in '${m[0]}'`);
+      notes.push(...(expr.notes || []));
+      return finish({ startDate: expr.start, endDate: expr.end });
+    }
+  }
 
   // --- since / after / from -------------------------------------------------
   {
@@ -1191,6 +1533,19 @@ export function parsePeriod(periodRaw, nowDate = new Date()) {
     }
   }
 
+  // --- exactly two ISO dates with any separator ("[2025-01-01, 2025-12-31]",
+  //     "start=2025-01-01 end=2025-12-31", ISO datetimes) -----------------------
+  if (!rollingActive) {
+    const isoAll = [...raw.matchAll(/\b(\d{4})-(\d{2})-(\d{2})(?![\d-])/g)]
+      .map((m) => exactISO(Number(m[1]), Number(m[2]), Number(m[3])))
+      .filter(Boolean);
+    const uniq = [...new Set(isoAll)].sort();
+    if (uniq.length === 2) {
+      notes.push(`read the two ISO dates in '${raw}' as the range ${uniq[0]} to ${uniq[1]}`);
+      return finish({ startDate: uniq[0], endDate: uniq[1] });
+    }
+  }
+
   // --- anything else: disclosed 12-month default --------------------------------
   return defaultResult(null);
 }
@@ -1210,6 +1565,12 @@ function extractForms(text) {
     if (/^[345]$/.test(mm)) {
       const before = whole.slice(Math.max(0, offset - 14), offset);
       if (new RegExp(`(?:${MONTH_RE})\\.?\\s*$`, "i").test(before)) return mm;
+      const after = whole.slice(offset + mm.length, offset + mm.length + 8);
+      if (/^\s*\/\d/.test(after) || /\d?\/$/.test(before.replace(/\s+$/, ""))) {
+        // "3/4/5" (only insider form numbers) is a form list; any other
+        // slash-adjacent digit belongs to a date ("3/2025", "3/4/2025").
+        if (!isInsiderSlashList(whole, offset)) return mm;
+      }
     }
     forms.push(canonicalForm(mm));
     return " ";
@@ -1388,8 +1749,10 @@ export function selectFilings(rows, { startDate, endDate, forms = [] }) {
 export function buildFilingViews(cik10, matched, limit = 50) {
   const capped = matched.slice(0, Math.max(1, Math.min(200, Number(limit) || 50)));
   const filings = capped.map((f) => {
-    const desc = f.primaryDocDescription || f.form || "SEC filing";
-    return `${f.form} — ${desc} (${f.filingDate}, accession ${f.accessionNumber})`;
+    const desc = f.primaryDocDescription || "";
+    const descPart = desc && desc !== f.form ? ` — ${desc}` : "";
+    const periodPart = f.reportDate ? `period ${f.reportDate}, ` : "";
+    return `${f.form}${descPart} filed ${f.filingDate} (${periodPart}accession ${f.accessionNumber})`;
   });
   const urls = capped.map((f) => ARCHIVE_DOC_URL(cik10, f.accessionNumber, f.primaryDocument));
   const filingDetails = capped.map((f) => ({
@@ -1454,6 +1817,7 @@ export async function lookupFilings(entityRaw, periodRaw, { limit = 50, deadline
   }
 
   const { cik10, name, tickers, forms: entityForms } = ent;
+  if (Array.isArray(ent.notes)) notes.push(...ent.notes.filter((n) => n && !notes.includes(n)));
 
   // Entity-form and period-form filters that differ are a UNION, disclosed.
   let unionNote = null;
@@ -1718,7 +2082,7 @@ export async function lookupFilings(entityRaw, periodRaw, { limit = 50, deadline
   }
 
   const primaryTicker = Array.isArray(tickers) && tickers.length ? tickers[0] : null;
-  const entityLabel = `${name || "Unknown registrant"} (${primaryTicker || `CIK ${cik10}`})`;
+  const entityLabel = `${name || "Unknown registrant"} (${primaryTicker ? `${primaryTicker}, CIK ${cik10}` : `CIK ${cik10}`})`;
 
   const formCounts = {};
   for (const f of matched) formCounts[f.form] = (formCounts[f.form] || 0) + 1;
@@ -1756,9 +2120,7 @@ export async function lookupFilings(entityRaw, periodRaw, { limit = 50, deadline
       ? ` Entity '${ent.requestedEntity}' matched registrant ${entityLabel} via ${ent.entityMatch}` +
         (ent.alternatives.length ? `; ${ent.alternatives.length} other registrant(s) also matched: ${ent.alternatives.join("; ")}` : "") +
         "."
-      : ent.alternatives.length
-        ? ` Other registrants matched too: ${ent.alternatives.join("; ")}.`
-        : "";
+      : "";
 
   // Every parser/resolution note is disclosed in the answer text (deduped;
   // the default-window note already fronts the answer).
@@ -1768,10 +2130,39 @@ export async function lookupFilings(entityRaw, periodRaw, { limit = 50, deadline
     .map((n) => (/[.]$/.test(n) ? n : n + "."))
     .join(" ");
 
+  // C.2 — form breakdown sentence: every matched filing in the window (never
+  // truncated by limit), top 8 forms, only when 2+ filings span 2+ forms.
+  const formEntries = Object.entries(formCounts)
+    .sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  let byFormSentence = "";
+  if (count >= 2 && formEntries.length >= 2) {
+    const top = formEntries.slice(0, 8).map(([f, c]) => `${f} ×${c}`).join(", ");
+    const rest = formEntries.length > 8 ? ` (+${formEntries.length - 8} other form types)` : "";
+    byFormSentence = ` By form: ${top}${rest}.`;
+  }
+
+  // C.3 — latest mode without a form filter: newest of each periodic/current
+  // form in the registrant's filings.recent rows already loaded.
+  let latestByForm = [];
+  if (periodBasis === "latest" && forms.length === 0) {
+    const want = ["10-K", "10-Q", "8-K"];
+    const hasPeriodic = recentRows.some((f) => f.form === "10-K" || f.form === "10-Q");
+    if (!hasPeriodic) want.push("20-F", "40-F", "6-K");
+    for (const wf of want) {
+      const hit = recentRows.find((f) => f.form === wf);
+      if (hit) latestByForm.push({ form: wf, filing_date: hit.filingDate, accession: hit.accessionNumber });
+    }
+  }
+  const latestByFormSentence = latestByForm.length
+    ? ` Most recent periodic and current reports: ${latestByForm.map((x) => `${x.form} filed ${x.filing_date} (accession ${x.accession})`).join("; ")}.`
+    : "";
+
+  const newestItems = filings.slice(0, 8);
+  const moreCount = count - newestItems.length;
   const answer =
     disclosurePrefix +
     (count > 0
-      ? `${head} Newest first: ${filings.slice(0, 3).join(" | ")}${filings.length > 3 ? " …" : ""}.`
+      ? `${head}${byFormSentence} Newest first: ${newestItems.join(" | ")}${moreCount > 0 ? ` … and ${moreCount} more` : ""}.${latestByFormSentence}`
       : `${head} Verified against SEC EDGAR submissions${historyFilesFetched ? ` incl. ${historyFilesFetched} archive file(s)` : ""}: no matching filings.`) +
     nonExactNote + (notesTrailer ? ` ${notesTrailer}` : "");
 
@@ -1810,6 +2201,7 @@ export async function lookupFilings(entityRaw, periodRaw, { limit = 50, deadline
     urls,
     filing_details: filingDetails,
     form_counts: formCounts,
+    latest_by_form: latestByForm,
     returned_count: filings.length,
     history_files_fetched: historyFilesFetched,
     cache_age_sec: maxCacheAge,

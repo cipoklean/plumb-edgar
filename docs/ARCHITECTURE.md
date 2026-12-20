@@ -5,7 +5,10 @@ HTTP GET/POST -> src/server.mjs (405 before health, strict body/params, 64 KiB b
   -> src/edgar.mjs lookupFilings(entity, period)
   -> parsePeriod: tolerant whole-string grammar — natural dates, ranges, halves,
      ordinal quarters, since/before windows, recency words, reporting-period
-     phrases (basis report_period_end), fiscal years (basis fiscal_year_*);
+     phrases (basis report_period_end), fiscal years (basis fiscal_year_*),
+     dotted/slash range separators, form lists, TTM words, as-of/week-of
+     windows, form-class words, decorated years, quarter spans, bare rolling
+     windows;
      unrecognized text degrades to the disclosed default_last_12_months window
   -> resolveEntity: tiered CIK -> alias -> ticker -> exact name -> SEC entity
      search -> normalized -> prefix -> words, then full-text mention mode

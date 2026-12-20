@@ -226,7 +226,7 @@ test("parsePeriod never throws: unrecognized, conflicting, empty all degrade to 
     }
   }
   // rolling + absolute is an internal conflict -> default, never a silent pick.
-  for (const input of ["last 30 days since 2024-01-01", "past 2 weeks in 2024", "ytd 2024"]) {
+  for (const input of ["last 30 days since 2024-01-01", "past 2 weeks in 2024"]) {
     const p = parsePeriod(input, NOW);
     assert.equal(p.basis, "default_last_12_months", input);
   }
@@ -334,7 +334,7 @@ test("buildFilingViews keeps filings/urls/filing_details aligned 1:1", () => {
   assert.equal(filings.length, 2);
   assert.equal(urls.length, 2);
   assert.equal(filingDetails.length, 2);
-  assert.match(filings[0], /^10-Q — Quarterly report \(2025-11-01, accession 0000320193-25-000079\)$/);
+  assert.match(filings[0], /^10-Q — Quarterly report filed 2025-11-01 \(period 2025-09-27, accession 0000320193-25-000079\)$/);
   assert.equal(
     urls[0],
     "https://www.sec.gov/Archives/edgar/data/320193/000032019325000079/aapl-20250927.htm"
@@ -502,6 +502,8 @@ const TICKER_FIXTURE = {
   4: { cik_str: 731766, ticker: "UNH", title: "UnitedHealth Group Inc" },
   5: { cik_str: 1000184, ticker: "SAP", title: "SAP SE" },
   6: { cik_str: 1403161, ticker: "V", title: "Visa Inc." },
+  7: { cik_str: 1045810, ticker: "NVDA", title: "NVIDIA CORP" },
+  8: { cik_str: 1067983, ticker: "BRK-B", title: "Berkshire Hathaway Inc" },
 };
 
 function entitySearchPayload(pairs) {
@@ -1497,4 +1499,388 @@ test("server transport: 405 on unsupported methods, strict POST shapes, limit ru
   ).json();
   assert.equal(conflict.signal_status, "error");
   assert.match(conflict.error, /conflicting/i);
+});
+
+// ---------------------------------------------------------------------------
+// 0.1.4 — CIK-bearing entity strings, ticker decorations, trailing tickers,
+// extended period grammar, answer enrichment.
+// ---------------------------------------------------------------------------
+
+const NOW2 = new Date("2026-12-20T00:00:00Z");
+
+test("0.1.4: parsePeriod regression table — previously-recognised inputs are bit-identical", () => {
+  const exp = {
+    "2023": ["2023-01-01", "2023-12-31"],
+    "Q4 2023": ["2023-10-01", "2023-12-31"],
+    "22 Nov 2023": ["2023-11-22", "2023-11-22"],
+    "11/22/2023": ["2023-11-22", "2023-11-22"],
+    "between 2023-01-01 and 2023-12-31": ["2023-01-01", "2023-12-31"],
+    "Jan 2023 - Mar 2023": ["2023-01-01", "2023-03-31"],
+    "last quarter": ["2026-07-01", "2026-09-30"],
+    "last year": ["2025-01-01", "2025-12-31"],
+    "8-K filings in March 2025": ["2025-03-01", "2025-03-31"],
+    "Form 4 last 30 days": ["2026-11-20", "2026-12-20"],
+    "13F-HR Q3 2024": ["2024-07-01", "2024-09-30"],
+  };
+  for (const [input, [s, e]] of Object.entries(exp)) {
+    const p = parsePeriod(input, NOW2);
+    assert.equal(p.basis, "calendar_filing_date", input);
+    assert.equal(p.startDate, s, input);
+    assert.equal(p.endDate, e, input);
+  }
+  for (const input of ["latest", "newest", "most recent"]) {
+    const p = parsePeriod(input, NOW2);
+    assert.equal(p.basis, "latest", input);
+    assert.equal(p.latest, true, input);
+  }
+  assert.equal(parsePeriod("FY2024", NOW2).basis, "fiscal_year_report_date");
+  const fye = parsePeriod("fiscal year ending September 28, 2024", NOW2);
+  assert.equal(fye.basis, "report_period_end");
+  assert.equal(fye.startDate, "2024-09-28");
+  assert.equal(parsePeriod("flibbertigibbet nonsense", NOW2).basis, "default_last_12_months");
+});
+
+test("0.1.4: parsePeriod dotted and slash range separators", () => {
+  const cases = [
+    ["2023-01-01..2023-12-31", "2023-01-01", "2023-12-31"],
+    ["2023-01-01/2023-12-31", "2023-01-01", "2023-12-31"],
+    ["2023-01..2023-06", "2023-01-01", "2023-06-30"],
+    ["2022..2024", "2022-01-01", "2024-12-31"],
+    ["01/01/2025-12/31/2025", "2025-01-01", "2025-12-31"],
+    ["01/01/2025 - 12/31/2025", "2025-01-01", "2025-12-31"],
+    ["1/1/2025 to 6/30/2025", "2025-01-01", "2025-06-30"],
+  ];
+  for (const [input, s, e] of cases) {
+    const p = parsePeriod(input, NOW2);
+    assert.equal(p.startDate, s, input);
+    assert.equal(p.endDate, e, input);
+    assert.equal(p.basis, "calendar_filing_date", input);
+  }
+  // single slash-dates are never split
+  assert.equal(parsePeriod("11/22/2023", NOW2).startDate, "2023-11-22");
+  assert.deepEqual(pick(parsePeriod("3/2025", NOW2)), { startDate: "2025-03-01", endDate: "2025-03-31" });
+});
+
+test("0.1.4: parsePeriod form-list connectors and form-slash-form lists", () => {
+  const p = parsePeriod("10-K, 10-Q and 8-K in 2024", NOW2);
+  assert.deepEqual(p.forms, ["10-K", "10-Q", "8-K"]);
+  assert.equal(p.startDate, "2024-01-01");
+  assert.equal(p.endDate, "2024-12-31");
+  const sl = parsePeriod("10-K/10-Q 2025", NOW2);
+  assert.deepEqual(sl.forms, ["10-K", "10-Q"]);
+  assert.equal(sl.startDate, "2025-01-01");
+  assert.equal(sl.endDate, "2025-12-31");
+  // slashes inside one form name and inside dates are not connectors
+  const amend = parsePeriod("10-K/A in 2024", NOW2);
+  assert.deepEqual(amend.forms, ["10-K/A"]);
+  const between = parsePeriod("10-Q between 2025-01-01 and 2025-12-31", NOW2);
+  assert.equal(between.startDate, "2025-01-01");
+  assert.equal(between.endDate, "2025-12-31");
+});
+
+test("0.1.4: parsePeriod recency plus form, TTM words, number words", () => {
+  for (const input of ["last 10-K", "latest 10-K", "the last 10-Q", "most recent 10-K"]) {
+    const p = parsePeriod(input, NOW2);
+    assert.equal(p.basis, "latest", input);
+    assert.equal(p.latest, true, input);
+    assert.ok(p.forms.length >= 1, input);
+  }
+  assert.deepEqual(parsePeriod("last 10-K", NOW2).forms, ["10-K"]);
+  for (const input of ["TTM", "LTM", "trailing twelve months", "trailing 12 months", "trailing year"]) {
+    const p = parsePeriod(input, NOW2);
+    assert.equal(p.basis, "calendar_filing_date", input);
+    assert.equal(p.startDate, "2025-12-20", input);
+    assert.equal(p.endDate, "2026-12-20", input);
+    assert.ok(!p.notes.some((n) => /not recognized/.test(n)), input);
+  }
+  assert.equal(parsePeriod("last twelve months", NOW2).startDate, "2025-12-20");
+  assert.equal(parsePeriod("past six months", NOW2).startDate, "2026-06-20");
+  assert.equal(parsePeriod("last three years", NOW2).startDate, "2023-12-20");
+});
+
+test("0.1.4: parsePeriod as-of, week-of, month-of", () => {
+  const asof = parsePeriod("as of 2024-06-30", NOW2);
+  assert.equal(asof.startDate, "2023-06-30");
+  assert.equal(asof.endDate, "2024-06-30");
+  assert.ok(asof.notes.some((n) => /interpreted 'as of 2024-06-30' as the 12 months ending 2024-06-30/.test(n)));
+  const wk = parsePeriod("week of 2024-03-04", NOW2);
+  assert.deepEqual(pick(wk), { startDate: "2024-03-04", endDate: "2024-03-10" });
+  const we = parsePeriod("week ending 2024-03-04", NOW2);
+  assert.deepEqual(pick(we), { startDate: "2024-02-27", endDate: "2024-03-04" });
+  const mo = parsePeriod("month of March 2024", NOW2);
+  assert.deepEqual(pick(mo), { startDate: "2024-03-01", endDate: "2024-03-31" });
+});
+
+test("0.1.4: parsePeriod form-class words map and disclose", () => {
+  const ar = parsePeriod("2019 annual report", NOW2);
+  assert.deepEqual(ar.forms, ["10-K", "20-F", "40-F"]);
+  assert.equal(ar.startDate, "2019-01-01");
+  assert.equal(ar.endDate, "2019-12-31");
+  assert.ok(ar.notes.some((n) => /read as forms 10-K, 20-F, 40-F/.test(n)));
+  assert.deepEqual(parsePeriod("quarterly", NOW2).forms, ["10-Q"]);
+  assert.deepEqual(parsePeriod("current report", NOW2).forms, ["8-K", "6-K"]);
+  assert.deepEqual(parsePeriod("proxy statement", NOW2).forms, ["DEF 14A"]);
+  assert.deepEqual(parsePeriod("insider trading", NOW2).forms, ["3", "4", "5"]);
+  // empty remainder keeps the disclosed form-only default
+  assert.equal(parsePeriod("annual", NOW2).basis, "default_last_12_months");
+  assert.deepEqual(parsePeriod("annual", NOW2).forms, ["10-K", "20-F", "40-F"]);
+});
+
+test("0.1.4: parsePeriod fiscal recency, since-IPO all-time words", () => {
+  const fy = parsePeriod("last fiscal year", NOW2);
+  assert.equal(fy.basis, "latest");
+  assert.equal(fy.latest, true);
+  assert.deepEqual(fy.forms, ["10-K", "20-F", "40-F"]);
+  const fq = parsePeriod("most recent fiscal quarter", NOW2);
+  assert.equal(fq.basis, "latest");
+  assert.deepEqual(fq.forms, ["10-Q"]);
+  for (const input of ["since IPO", "since inception", "since listing", "lifetime", "entire history", "all filings", "full history"]) {
+    const p = parsePeriod(input, NOW2);
+    assert.equal(p.startDate, "1993-01-01", input);
+    assert.equal(p.endDate, "2026-12-20", input);
+  }
+});
+
+test("0.1.4: parsePeriod decorated years, quarter spans, halves, year-scoped YTD, month ranges, bare rolling", () => {
+  for (const input of ["CY2025", "CY 2025", "calendar 2025", "year 2025", "the year 2025", "in the year 2025", "full year 2025"]) {
+    assert.deepEqual(pick(parsePeriod(input, NOW2)), { startDate: "2025-01-01", endDate: "2025-12-31" }, input);
+  }
+  assert.equal(parsePeriod("FY2025", NOW2).basis, "fiscal_year_report_date"); // FY stays fiscal
+  assert.deepEqual(pick(parsePeriod("Q1-Q3 2025", NOW2)), { startDate: "2025-01-01", endDate: "2025-09-30" });
+  assert.deepEqual(pick(parsePeriod("Q1 to Q3 2025", NOW2)), { startDate: "2025-01-01", endDate: "2025-09-30" });
+  assert.deepEqual(pick(parsePeriod("first three quarters of 2025", NOW2)), { startDate: "2025-01-01", endDate: "2025-09-30" });
+  assert.deepEqual(pick(parsePeriod("first two quarters of 2025", NOW2)), { startDate: "2025-01-01", endDate: "2025-06-30" });
+  assert.deepEqual(pick(parsePeriod("1H 2025", NOW2)), { startDate: "2025-01-01", endDate: "2025-06-30" });
+  assert.deepEqual(pick(parsePeriod("2H 2025", NOW2)), { startDate: "2025-07-01", endDate: "2025-12-31" });
+  assert.deepEqual(pick(parsePeriod("H2 2025", NOW2)), { startDate: "2025-07-01", endDate: "2025-12-31" });
+  // year-scoped YTD
+  assert.deepEqual(pick(parsePeriod("2026 YTD", NOW2)), { startDate: "2026-01-01", endDate: "2026-12-20" });
+  assert.deepEqual(pick(parsePeriod("YTD 2026", NOW2)), { startDate: "2026-01-01", endDate: "2026-12-20" });
+  const past = parsePeriod("2024 YTD", NOW2);
+  assert.deepEqual(pick(past), { startDate: "2024-01-01", endDate: "2024-12-31" });
+  assert.ok(past.notes.some((n) => /full year/.test(n)));
+  assert.deepEqual(pick(parsePeriod("ytd", NOW2)), { startDate: "2026-01-01", endDate: "2026-12-20" });
+  // month ranges sharing one year
+  assert.deepEqual(pick(parsePeriod("Jan-Mar 2025", NOW2)), { startDate: "2025-01-01", endDate: "2025-03-31" });
+  assert.deepEqual(pick(parsePeriod("January to March 2025", NOW2)), { startDate: "2025-01-01", endDate: "2025-03-31" });
+  assert.deepEqual(pick(parsePeriod("Jan–Jun 2025", NOW2)), { startDate: "2025-01-01", endDate: "2025-06-30" });
+  // bare / decorated rolling windows — and never a Form 5 filter
+  const five = parsePeriod("5 years", NOW2);
+  assert.deepEqual(pick(five), { startDate: "2021-12-20", endDate: "2026-12-20" });
+  assert.deepEqual(five.forms, []);
+  assert.deepEqual(pick(parsePeriod("18 months", NOW2)), { startDate: "2025-06-20", endDate: "2026-12-20" });
+  assert.deepEqual(pick(parsePeriod("90 days", NOW2)), { startDate: "2026-09-21", endDate: "2026-12-20" });
+  assert.deepEqual(pick(parsePeriod("over the last 5 years", NOW2)), { startDate: "2021-12-20", endDate: "2026-12-20" });
+  assert.deepEqual(pick(parsePeriod("in the last 30 days", NOW2)), { startDate: "2026-11-20", endDate: "2026-12-20" });
+  assert.deepEqual(pick(parsePeriod("previous 3 months", NOW2)), { startDate: "2026-09-20", endDate: "2026-12-20" });
+  assert.deepEqual(pick(parsePeriod("trailing 6 months", NOW2)), { startDate: "2026-06-20", endDate: "2026-12-20" });
+});
+
+// --- entity resolution ----------------------------------------------------
+
+function subStub(rows) {
+  const routes = { "company_tickers.json": TICKER_FIXTURE, "search-index?keysTyped=": entitySearchPayload([]) };
+  for (const [cik, name, tickers] of rows) {
+    routes[`submissions/CIK${cik}.json`] = submissionsFixture({ cik: Number(cik), cikName: name, tickers, recent: col([]), files: [] });
+  }
+  return routes;
+}
+
+test("0.1.4: explicit CIK anywhere in the entity string wins", async (t) => {
+  const restore = stubFetch(subStub([
+    ["0001403161", "Visa Inc.", ["V"]],
+    ["0001679788", "Coinbase Global, Inc.", ["COIN"]],
+    ["0000034088", "Exxon Mobil Corp", []],
+    ["0000104169", "Walmart Inc.", ["WMT"]],
+    ["0000320193", "Apple Inc.", ["AAPL"]],
+  ]));
+  t.after(restore);
+  for (const [input, cik] of [
+    ["Visa Inc. V CIK 0001403161", "0001403161"],
+    ["Coinbase Global, Inc. COIN CIK 1679788", "0001679788"],
+    ["Exxon Mobil Corporation (XOM), CIK 34088", "0000034088"],
+    ["Walmart Inc. WMT CIK 0000104169", "0000104169"],
+    ["Apple Inc. - CIK 320193", "0000320193"],
+    ["SEC registrant 0000320193", "0000320193"],
+    ["1403161", "0001403161"],
+  ]) {
+    const out = await resolveEntity(input);
+    assert.equal(out.cik10, cik, input);
+    assert.equal(out.entityMatch, "cik", input);
+  }
+});
+
+test("0.1.4: stated CIK that does not exist falls back to the name with a note", async (t) => {
+  const restore = stubFetch(subStub([["0000320193", "Apple Inc.", ["AAPL"]]]));
+  t.after(restore);
+  const out = await resolveEntity("Apple Inc. CIK 0009999999");
+  assert.equal(out.cik10, "0000320193");
+  assert.notEqual(out.entityMatch, "cik");
+  assert.ok((out.notes || []).some((n) => /stated CIK 0009999999 was not found/.test(n)), JSON.stringify(out.notes));
+});
+
+test("0.1.4: digits that are not labelled or padded are never read as a CIK", async (t) => {
+  const restore = stubFetch(subStub([]));
+  t.after(restore);
+  const out = await resolveEntity("Form 10-K 2024");
+  assert.ok(out === null || out.entityMatch !== "cik");
+});
+
+test("0.1.4: exchange and Bloomberg ticker decorations resolve through the ticker tier", async (t) => {
+  const restore = stubFetch(subStub([
+    ["0000320193", "Apple Inc.", ["AAPL"]],
+    ["0000789019", "MICROSOFT CORP", ["MSFT"]],
+  ]));
+  t.after(restore);
+  assert.equal((await resolveEntity("NASDAQ:AAPL")).cik10, "0000320193");
+  assert.equal((await resolveEntity("ticker: MSFT")).cik10, "0000789019");
+  assert.equal((await resolveEntity("AAPL US")).cik10, "0000320193");
+  assert.equal((await resolveEntity("AAPL US Equity")).cik10, "0000320193");
+});
+
+test("0.1.4: trailing upper-case ticker split resolves name-plus-ticker strings", async (t) => {
+  const restore = stubFetch(subStub([
+    ["0001045810", "NVIDIA CORP", ["NVDA"]],
+    ["0001067983", "Berkshire Hathaway Inc", ["BRK-B", "BRK-A"]],
+  ]));
+  t.after(restore);
+  const nv = await resolveEntity("NVIDIA Corporation NVDA");
+  assert.equal(nv.cik10, "0001045810");
+  const brk = await resolveEntity("Berkshire Hathaway Inc. BRK.B");
+  assert.equal(brk.cik10, "0001067983");
+});
+
+test("0.1.4: unknown names still fall through to the fallback path (null)", async (t) => {
+  const restore = stubFetch(subStub([]));
+  t.after(restore);
+  const out = await resolveEntity("Zzzqqq Neverheardofit Holdings");
+  assert.equal(out, null);
+});
+
+// --- answer enrichment ----------------------------------------------------
+
+test("0.1.4: headline names the CIK; form_counts cover all matched before limit; By form sentence", async (t) => {
+  const recent = col([
+    { acc: "0001555001-26-000007", fd: "2026-12-01", form: "144" },
+    { acc: "0001555001-26-000006", fd: "2026-11-01", form: "144" },
+    { acc: "0001555001-26-000005", fd: "2026-10-01", form: "144" },
+    { acc: "0001555001-26-000004", fd: "2026-09-01", form: "144" },
+    { acc: "0001555001-26-000003", fd: "2026-08-01", form: "8-K" },
+    { acc: "0001555001-26-000002", fd: "2026-07-01", form: "8-K" },
+    { acc: "0001555001-26-000001", fd: "2026-06-01", form: "10-Q" },
+  ]);
+  const sub = submissionsFixture({ cik: 1555001, cikName: "Insider Heavy Inc.", tickers: ["INH"], recent, files: [] });
+  const restore = stubFetch({ "submissions/CIK0001555001.json": sub, "company_tickers.json": TICKER_FIXTURE });
+  t.after(restore);
+  const out = await lookupFilings("CIK 0001555001", "2026", { limit: 2 });
+  assert.equal(out.filing_count, 7);
+  assert.equal(out.returned_count, 2); // limit truncation
+  const total = Object.values(out.form_counts).reduce((a, b) => a + b, 0);
+  assert.equal(total, 7); // form_counts span ALL matched filings, not the truncated view
+  assert.deepEqual(out.form_counts, { 144: 4, "8-K": 2, "10-Q": 1 });
+  assert.match(out.answer, /By form: 144 ×4, 8-K ×2, 10-Q ×1\./);
+  assert.match(out.answer, /Insider Heavy Inc\. \(INH, CIK 0001555001\): 7 SEC filings/);
+});
+
+test("0.1.4: By form sentence suppressed under 2 filings or a single form", async (t) => {
+  const recent = col([
+    { acc: "0001555002-26-000003", fd: "2026-12-01", form: "8-K" },
+    { acc: "0001555002-26-000002", fd: "2026-11-01", form: "8-K" },
+    { acc: "0001555002-26-000001", fd: "2026-10-01", form: "8-K" },
+  ]);
+  const sub = submissionsFixture({ cik: 1555002, cikName: "One Form Co", tickers: [], recent, files: [] });
+  const restore = stubFetch({ "submissions/CIK0001555002.json": sub, "company_tickers.json": TICKER_FIXTURE });
+  t.after(restore);
+  const out = await lookupFilings("CIK 0001555002", "2026");
+  assert.equal(out.filing_count, 3);
+  assert.doesNotMatch(out.answer, /By form:/);
+  // no ticker: headline is NAME (CIK ...)
+  assert.match(out.answer, /One Form Co \(CIK 0001555002\):/);
+});
+
+test("0.1.4: latest_by_form only in latest mode without a form filter", async (t) => {
+  const recent = col([
+    { acc: "0001555003-26-000172", fd: "2026-12-10", form: "8-K" },
+    { acc: "0001555003-26-000100", fd: "2026-11-05", form: "10-K", rd: "2026-09-30" },
+    { acc: "0001555003-26-000099", fd: "2026-08-01", form: "10-Q", rd: "2026-06-30" },
+  ]);
+  const sub = submissionsFixture({ cik: 1555003, cikName: "Periodic Co", tickers: ["PRC"], recent, files: [] });
+  const restore = stubFetch({ "submissions/CIK0001555003.json": sub, "company_tickers.json": TICKER_FIXTURE });
+  t.after(restore);
+  const out = await lookupFilings("CIK 0001555003", "latest");
+  assert.equal(out.period_basis, "latest");
+  assert.deepEqual(out.latest_by_form, [
+    { form: "10-K", filing_date: "2026-11-05", accession: "0001555003-26-000100" },
+    { form: "10-Q", filing_date: "2026-08-01", accession: "0001555003-26-000099" },
+    { form: "8-K", filing_date: "2026-12-10", accession: "0001555003-26-000172" },
+  ]);
+  assert.match(out.answer, /Most recent periodic and current reports: 10-K filed 2026-11-05 \(accession 0001555003-26-000100\)/);
+  // form-filtered latest suppresses it
+  const filtered = await lookupFilings("CIK 0001555003", "latest 10-K");
+  assert.deepEqual(filtered.latest_by_form, []);
+  assert.doesNotMatch(filtered.answer, /Most recent periodic and current reports/);
+  // non-latest windows never carry it
+  const win = await lookupFilings("CIK 0001555003", "2026");
+  assert.deepEqual(win.latest_by_form, []);
+});
+
+test("0.1.4: newest-first items carry filed date, period, accession; up to 8 then 'and N more'", async (t) => {
+  const rows = [];
+  for (let i = 1; i <= 10; i++) {
+    rows.push({ acc: `0001555004-26-0000${String(i).padStart(2, "0")}`, fd: `2026-${String(13 - i).padStart(2, "0")}-01`, form: "8-K", rd: `2026-${String(12 - i).padStart(2, "0")}-15` });
+  }
+  const recent = col(rows);
+  const sub = submissionsFixture({ cik: 1555004, cikName: "Busy Co", tickers: [], recent, files: [] });
+  const restore = stubFetch({ "submissions/CIK0001555004.json": sub, "company_tickers.json": TICKER_FIXTURE });
+  t.after(restore);
+  const out = await lookupFilings("CIK 0001555004", "2026");
+  assert.equal(out.filing_count, 10);
+  assert.match(out.answer, /8-K filed 2026-12-01 \(period 2026-11-15, accession 0001555004-26-000001\)/);
+  assert.match(out.answer, /… and 2 more\./);
+  // description printed only when it differs from the form: fixture desc == form, so no '8-K — 8-K'
+  assert.doesNotMatch(out.answer, /8-K — 8-K/);
+});
+
+test("0.1.4: review hardening — bare year numbers, N-months-ended, shorthand quarters, 3/4/5 lists, two-ISO fallback", () => {
+  const now = new Date("2026-12-20T00:00:00Z");
+  const P = (p) => parsePeriod(p, now);
+  // A bare 4-digit number before a unit is a year, never a rolling length.
+  assert.equal(P("2024 year").basis, "default_last_12_months");
+  assert.equal(P("2025 quarter 2").basis, "default_last_12_months");
+  assert.deepEqual([P("5 years").startDate, P("5 years").endDate, P("5 years").forms], ["2021-12-20", "2026-12-20", []]);
+  // "N months ended <date>" is a reporting period; the digit is never Form 3.
+  for (const [p, d] of [
+    ["three months ended June 30, 2025", "2025-06-30"],
+    ["3 months ended March 31, 2024", "2024-03-31"],
+    ["six months ended June 30, 2025", "2025-06-30"],
+    ["nine months ended September 30, 2025", "2025-09-30"],
+    ["twelve months ended December 31, 2024", "2024-12-31"],
+  ]) {
+    const r = P(p);
+    assert.equal(r.basis, "report_period_end", p);
+    assert.equal(r.reportPeriodEnd, d, p);
+    assert.deepEqual(r.forms, [], p);
+  }
+  // Shorthand quarters and two-digit fiscal years.
+  for (const p of ["2025-Q2", "2025Q2", "2Q25", "2Q 2025", "Q2'25"]) {
+    const r = P(p);
+    assert.deepEqual([r.startDate, r.endDate], ["2025-04-01", "2025-06-30"], p);
+  }
+  assert.equal(P("FY24").fiscalYear, 2024);
+  assert.equal(P("FY'24").fiscalYear, 2024);
+  assert.equal(P("FY2024").fiscalYear, 2024);
+  // 3/4/5 is an insider-form list; 3/2025 and 3/4/2025 are dates.
+  assert.deepEqual(P("3/4/5 2025").forms, ["3", "4", "5"]);
+  assert.deepEqual([P("3/4/5 2025").startDate, P("3/4/5 2025").endDate], ["2025-01-01", "2025-12-31"]);
+  assert.deepEqual([P("3/2025").startDate, P("3/2025").endDate, P("3/2025").forms], ["2025-03-01", "2025-03-31", []]);
+  assert.deepEqual([P("3/4/2025").startDate, P("3/4/2025").endDate, P("3/4/2025").forms], ["2025-03-04", "2025-03-04", []]);
+  // Exactly two ISO dates with any separator form a disclosed range.
+  for (const p of ["2025-01-01,2025-12-31", "[2025-01-01, 2025-12-31]", "start=2025-01-01 end=2025-12-31", "2025-01-01T00:00:00Z to 2025-12-31T23:59:59Z"]) {
+    const r = P(p);
+    assert.deepEqual([r.basis, r.startDate, r.endDate], ["calendar_filing_date", "2025-01-01", "2025-12-31"], p);
+    assert.ok(r.notes.some((n) => /two ISO dates/.test(n)), p);
+  }
+  // One ISO date stays a single day; decorated years work inside ranges.
+  assert.deepEqual([P("2025-03-04").startDate, P("2025-03-04").endDate], ["2025-03-04", "2025-03-04"]);
+  assert.deepEqual([P("calendar year 2024 through calendar year 2025").startDate, P("calendar year 2024 through calendar year 2025").endDate], ["2024-01-01", "2025-12-31"]);
 });

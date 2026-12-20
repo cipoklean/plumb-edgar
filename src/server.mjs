@@ -7,13 +7,12 @@
 
 import http from "node:http";
 import { randomUUID } from "node:crypto";
-import { lookupFilings, DEADLINE_MS } from "./edgar.mjs";
+import { lookupFilings, DEADLINE_MS, VERSION } from "./edgar.mjs";
 import { journalWrite } from "./journal.mjs";
 
 const PORT = Number(process.env.PORT || 8715);
 const HOST = process.env.HOST || "127.0.0.1";
 const STARTED_AT = new Date().toISOString();
-const VERSION = "0.1.3";
 
 const stats = {
   requests: 0,
