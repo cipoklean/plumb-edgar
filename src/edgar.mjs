@@ -8,7 +8,7 @@
 
 import { createHash } from "node:crypto";
 
-export const VERSION = "0.1.4";
+export const VERSION = "0.1.5";
 
 export const SEC_UA =
   process.env.SEC_USER_AGENT || `PlumblineEdgar/${VERSION} (aghaziedavid@gmail.com)`;
@@ -2089,7 +2089,6 @@ export async function lookupFilings(entityRaw, periodRaw, { limit = 50, deadline
 
   const { filings, urls, filingDetails } = buildFilingViews(cik10, matched, limit);
 
-  const formNote = forms.length ? ` for form(s) ${forms.join(", ")}` : "";
   const basisHuman = {
     calendar_filing_date: "filing-date window",
     latest: "newest matching filing",
@@ -2104,12 +2103,31 @@ export async function lookupFilings(entityRaw, periodRaw, { limit = 50, deadline
   const count = matched.length;
   const status = count > 0 ? "verified" : "verified_zero";
 
-  const head =
-    `${entityLabel}: ${count} SEC filing${count === 1 ? "" : "s"}${formNote} — ` +
-    `${basisHuman} ${windowNote}` +
-    (newest ? `; newest ${newest.form} filed ${newest.filingDate} (accession ${newest.accessionNumber})` : "") +
-    (count > filings.length ? `; showing ${filings.length} of ${count}` : "") +
-    ".";
+  // 0.1.5 — the node reads only the first few hundred characters of the
+  // answer, so the lead sentence must state entity, count, forms and period
+  // in plain words, with the headline report types close behind.
+  const askedLabel = (() => {
+    const collapsed = String(periodRaw ?? "").replace(/\s+/g, " ").trim();
+    const cut = collapsed.length > 80 ? collapsed.slice(0, 80) : collapsed;
+    return cut && periodBasis !== "default_last_12_months" ? `the period '${cut}'` : "the last 12 months";
+  })();
+  const windowPhrase = `(${basisHuman} ${windowNote})`;
+  const leadForm = forms.length ? ` of form ${forms.join(", ")}` : "";
+
+  const head = (() => {
+    if (count === 0) {
+      return `${entityLabel} has no SEC EDGAR filings${leadForm} for ${askedLabel} ${windowPhrase}.`;
+    }
+    if (periodBasis === "latest") {
+      return `The newest SEC EDGAR filing of ${entityLabel}${forms.length ? ` among form(s) ${forms.join(", ")}` : ""} is a Form ${newest.form} filed ${newest.filingDate} (accession ${newest.accessionNumber}).`;
+    }
+    return `${entityLabel} has ${count} SEC EDGAR filing${count === 1 ? "" : "s"}${leadForm} for ${askedLabel} ${windowPhrase}.`;
+  })();
+
+  const newestIsSentence = periodBasis !== "latest" && count > 0
+    ? ` The newest is a Form ${newest.form} filed ${newest.filingDate} (accession ${newest.accessionNumber}).`
+    : "";
+  const showingSentence = count > filings.length ? ` Showing ${filings.length} of ${count}.` : "";
 
   const disclosurePrefix = periodBasis === "default_last_12_months" && notes.length
     ? `${notes[notes.length - 1].startsWith("Period '") ? notes[notes.length - 1] : notes.find((n) => n.startsWith("Period '")) || notes[notes.length - 1]}. `
@@ -2136,10 +2154,26 @@ export async function lookupFilings(entityRaw, periodRaw, { limit = 50, deadline
     .sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
   let byFormSentence = "";
   if (count >= 2 && formEntries.length >= 2) {
-    const top = formEntries.slice(0, 8).map(([f, c]) => `${f} ×${c}`).join(", ");
+    const words = formEntries.slice(0, 8).map(([f, c]) => `${c} ${/^form/i.test(f) ? f : `Form ${f}`}`);
+    const listing = words.length === 1 ? words[0] : `${words.slice(0, -1).join(", ")} and ${words[words.length - 1]}`;
     const rest = formEntries.length > 8 ? ` (+${formEntries.length - 8} other form types)` : "";
-    byFormSentence = ` By form: ${top}${rest}.`;
+    byFormSentence = ` By form: ${listing}${rest}.`;
   }
+
+  // 0.1.5 — key reports: the newest matched filing of each priority form, so
+  // the headline report types land inside the node's reading window.
+  const KEY_REPORT_FORMS = ["10-K", "10-Q", "8-K", "20-F", "40-F", "6-K", "DEF 14A", "S-1"];
+  let keyReports = [];
+  if (forms.length === 0 && periodBasis !== "latest" && formEntries.length >= 2) {
+    for (const wf of KEY_REPORT_FORMS) {
+      const hit = matched.find((f) => f.form === wf);
+      if (hit) keyReports.push({ form: wf, filing_date: hit.filingDate, report_date: hit.reportDate || null, accession: hit.accessionNumber });
+      if (keyReports.length >= 3) break;
+    }
+  }
+  const keyReportsSentence = keyReports.length
+    ? ` Key reports in the window: ${keyReports.map((x) => `${x.form} filed ${x.filing_date}${x.report_date ? ` (period ${x.report_date})` : ""}`).join("; ")}.`
+    : "";
 
   // C.3 — latest mode without a form filter: newest of each periodic/current
   // form in the registrant's filings.recent rows already loaded.
@@ -2162,7 +2196,7 @@ export async function lookupFilings(entityRaw, periodRaw, { limit = 50, deadline
   const answer =
     disclosurePrefix +
     (count > 0
-      ? `${head}${byFormSentence} Newest first: ${newestItems.join(" | ")}${moreCount > 0 ? ` … and ${moreCount} more` : ""}.${latestByFormSentence}`
+      ? `${head}${byFormSentence}${keyReportsSentence}${newestIsSentence}${showingSentence} Newest first: ${newestItems.join(" | ")}${moreCount > 0 ? ` … and ${moreCount} more` : ""}.${latestByFormSentence}`
       : `${head} Verified against SEC EDGAR submissions${historyFilesFetched ? ` incl. ${historyFilesFetched} archive file(s)` : ""}: no matching filings.`) +
     nonExactNote + (notesTrailer ? ` ${notesTrailer}` : "");
 
@@ -2201,6 +2235,7 @@ export async function lookupFilings(entityRaw, periodRaw, { limit = 50, deadline
     urls,
     filing_details: filingDetails,
     form_counts: formCounts,
+    key_reports: keyReports,
     latest_by_form: latestByForm,
     returned_count: filings.length,
     history_files_fetched: historyFilesFetched,

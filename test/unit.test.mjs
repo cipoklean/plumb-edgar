@@ -1778,8 +1778,8 @@ test("0.1.4: headline names the CIK; form_counts cover all matched before limit;
   const total = Object.values(out.form_counts).reduce((a, b) => a + b, 0);
   assert.equal(total, 7); // form_counts span ALL matched filings, not the truncated view
   assert.deepEqual(out.form_counts, { 144: 4, "8-K": 2, "10-Q": 1 });
-  assert.match(out.answer, /By form: 144 ×4, 8-K ×2, 10-Q ×1\./);
-  assert.match(out.answer, /Insider Heavy Inc\. \(INH, CIK 0001555001\): 7 SEC filings/);
+  assert.match(out.answer, /By form: 4 Form 144, 2 Form 8-K and 1 Form 10-Q\./);
+  assert.match(out.answer, /Insider Heavy Inc\. \(INH, CIK 0001555001\) has 7 SEC EDGAR filings for the period '2026' \(filing-date window 2026-01-01 to 2026-12-31\)\./);
 });
 
 test("0.1.4: By form sentence suppressed under 2 filings or a single form", async (t) => {
@@ -1795,7 +1795,7 @@ test("0.1.4: By form sentence suppressed under 2 filings or a single form", asyn
   assert.equal(out.filing_count, 3);
   assert.doesNotMatch(out.answer, /By form:/);
   // no ticker: headline is NAME (CIK ...)
-  assert.match(out.answer, /One Form Co \(CIK 0001555002\):/);
+  assert.match(out.answer, /One Form Co \(CIK 0001555002\) has 3 SEC EDGAR filings/);
 });
 
 test("0.1.4: latest_by_form only in latest mode without a form filter", async (t) => {
@@ -1883,4 +1883,107 @@ test("0.1.4: review hardening — bare year numbers, N-months-ended, shorthand q
   // One ISO date stays a single day; decorated years work inside ranges.
   assert.deepEqual([P("2025-03-04").startDate, P("2025-03-04").endDate], ["2025-03-04", "2025-03-04"]);
   assert.deepEqual([P("calendar year 2024 through calendar year 2025").startDate, P("calendar year 2024 through calendar year 2025").endDate], ["2024-01-01", "2025-12-31"]);
+});
+
+// --- 0.1.5: answer lead sentence, worded form breakdown, key reports ---
+
+test("0.1.5: Caterpillar-shaped mixed-form window — lead, worded breakdown, key reports", async (t) => {
+  const recent = col([
+    { acc: "0001823001-24-000016", fd: "2024-09-04", form: "8-K", rd: "2024-08-29" },
+    { acc: "0001823001-24-000015", fd: "2024-08-07", form: "10-Q", rd: "2024-06-30" },
+    ...Array.from({ length: 16 }, (_, i) => ({ acc: `0001823001-24-4${String(i).padStart(3, "0")}`, fd: `2024-07-${String((i % 28) + 1).padStart(2, "0")}`, form: "4" })),
+    ...Array.from({ length: 3 }, (_, i) => ({ acc: `0001823001-24-1${String(i).padStart(3, "0")}`, fd: `2024-07-${String((i % 28) + 1).padStart(2, "0")}`, form: "144" })),
+    { acc: "0001823001-24-000001", fd: "2024-07-02", form: "8-K" },
+  ]);
+  const sub = submissionsFixture({ cik: 18230, cikName: "CATERPILLAR INC", tickers: ["CAT"], recent, files: [] });
+  const restore = stubFetch({ "submissions/CIK0000018230.json": sub, "company_tickers.json": TICKER_FIXTURE });
+  t.after(restore);
+  const out = await lookupFilings("CIK 0000018230", "Q3 2024");
+  assert.equal(out.filing_count, 22);
+  assert.match(out.answer, /^CATERPILLAR INC \(CAT, CIK 0000018230\) has 22 SEC EDGAR filings for the period 'Q3 2024' \(filing-date window 2024-07-01 to 2024-09-30\)\./);
+  assert.match(out.answer, /By form: 16 Form 4, 3 Form 144, 2 Form 8-K and 1 Form 10-Q\./);
+  assert.match(out.answer, /Key reports in the window: 10-Q filed 2024-08-07 \(period 2024-06-30\); 8-K filed 2024-09-04 \(period 2024-08-29\)\./);
+  assert.deepEqual(out.key_reports, [
+    { form: "10-Q", filing_date: "2024-08-07", report_date: "2024-06-30", accession: "0001823001-24-000015" },
+    { form: "8-K", filing_date: "2024-09-04", report_date: "2024-08-29", accession: "0001823001-24-000016" },
+  ]);
+  assert.match(out.answer, /The newest is a Form /);
+  // the whole point of the release: the 10-Q sits inside the node's reading window
+  assert.ok(out.answer.indexOf("10-Q") >= 0 && out.answer.indexOf("10-Q") < 450, `10-Q position ${out.answer.indexOf("10-Q")}`);
+});
+
+test("0.1.5: form-filtered request — no key-reports sentence, key_reports empty", async (t) => {
+  const recent = col([
+    { acc: "0001555010-26-000003", fd: "2026-11-01", form: "10-Q", rd: "2026-09-30" },
+    { acc: "0001555010-26-000002", fd: "2026-08-01", form: "10-Q", rd: "2026-06-30" },
+    { acc: "0001555010-26-000001", fd: "2026-06-15", form: "8-K" },
+  ]);
+  const sub = submissionsFixture({ cik: 1555010, cikName: "Filter Co", tickers: [], recent, files: [] });
+  const restore = stubFetch({ "submissions/CIK0001555010.json": sub, "company_tickers.json": TICKER_FIXTURE });
+  t.after(restore);
+  const out = await lookupFilings("CIK 0001555010", "10-Q in 2026");
+  assert.equal(out.filing_count, 2);
+  assert.deepEqual(out.key_reports, []);
+  assert.doesNotMatch(out.answer, /Key reports in the window/);
+  assert.match(out.answer, /has 2 SEC EDGAR filings of form 10-Q for the period '10-Q in 2026'/);
+});
+
+test("0.1.5: latest mode lead names the newest filing", async (t) => {
+  const recent = col([
+    { acc: "0001555011-26-000002", fd: "2026-12-10", form: "8-K" },
+    { acc: "0001555011-26-000001", fd: "2026-11-05", form: "10-K", rd: "2026-09-30" },
+  ]);
+  const sub = submissionsFixture({ cik: 1555011, cikName: "Latest Co", tickers: ["LAT"], recent, files: [] });
+  const restore = stubFetch({ "submissions/CIK0001555011.json": sub, "company_tickers.json": TICKER_FIXTURE });
+  t.after(restore);
+  const out = await lookupFilings("CIK 0001555011", "latest");
+  assert.match(out.answer, /^The newest SEC EDGAR filing of Latest Co \(LAT, CIK 0001555011\) is a Form 8-K filed 2026-12-10 \(accession 0001555011-26-000002\)\./);
+  assert.doesNotMatch(out.answer, /The newest is a Form/); // no redundant sentence in latest mode
+});
+
+test("0.1.5: zero filings lead sentence", async (t) => {
+  const recent = col([{ acc: "0001555012-26-000001", fd: "2026-01-15", form: "8-K" }]);
+  const sub = submissionsFixture({ cik: 1555012, cikName: "Sparse Co", tickers: [], recent, files: [] });
+  const restore = stubFetch({ "submissions/CIK0001555012.json": sub, "company_tickers.json": TICKER_FIXTURE });
+  t.after(restore);
+  const out = await lookupFilings("CIK 0001555012", "Q3 2024");
+  assert.equal(out.filing_count, 0);
+  assert.match(out.answer, /^Sparse Co \(CIK 0001555012\) has no SEC EDGAR filings for the period 'Q3 2024' \(filing-date window 2024-07-01 to 2024-09-30\)\. Verified against SEC EDGAR submissions/);
+});
+
+test("0.1.5: default window — disclosure prefix first, askedLabel 'the last 12 months'", async (t) => {
+  const recent = col([
+    { acc: "0001555013-26-000002", fd: "2026-06-01", form: "10-Q", rd: "2026-03-31" },
+    { acc: "0001555013-26-000001", fd: "2026-03-01", form: "10-K", rd: "2025-12-31" },
+  ]);
+  const sub = submissionsFixture({ cik: 1555013, cikName: "Default Co", tickers: [], recent, files: [] });
+  const restore = stubFetch({ "submissions/CIK0001555013.json": sub, "company_tickers.json": TICKER_FIXTURE });
+  t.after(restore);
+  const out = await lookupFilings("CIK 0001555013", "flibbertigibbet");
+  assert.equal(out.period_basis, "default_last_12_months");
+  assert.match(out.answer, /^Period 'flibbertigibbet' was not recognized/);
+  assert.match(out.answer, /has 2 SEC EDGAR filings for the last 12 months \(default window /);
+});
+
+test("0.1.5: limited view carries 'Showing N of M.'", async (t) => {
+  const recent = col(Array.from({ length: 12 }, (_, i) => ({ acc: `0001555014-26-${String(i).padStart(4, "0")}`, fd: `2026-${String((i % 12) + 1).padStart(2, "0")}-10`, form: "8-K" })));
+  const sub = submissionsFixture({ cik: 1555014, cikName: "Busy Co", tickers: [], recent, files: [] });
+  const restore = stubFetch({ "submissions/CIK0001555014.json": sub, "company_tickers.json": TICKER_FIXTURE });
+  t.after(restore);
+  const out = await lookupFilings("CIK 0001555014", "2026", { limit: 5 });
+  assert.equal(out.filing_count, 12);
+  assert.match(out.answer, / Showing 5 of 12\. /);
+});
+
+test("0.1.5: 81+ char period is cut to 80 in the lead", async (t) => {
+  const recent = col([{ acc: "0001555015-26-000001", fd: "2026-06-01", form: "8-K" }]);
+  const sub = submissionsFixture({ cik: 1555015, cikName: "Long Co", tickers: [], recent, files: [] });
+  const restore = stubFetch({ "submissions/CIK0001555015.json": sub, "company_tickers.json": TICKER_FIXTURE });
+  t.after(restore);
+  // a long but parseable period phrase: month names repeated — use a long garbage-free form
+  const longPeriod = "between January 1 2026 and June 30 2026 extra padding words make this string very long indeed yes";
+  const out = await lookupFilings("CIK 0001555015", longPeriod);
+  const m = out.answer.match(/has \d+ SEC EDGAR filings? for (.+?) \(/);
+  assert.ok(m, out.answer.slice(0, 200));
+  assert.ok(m[1].length <= 80, `askedLabel length ${m[1].length}`);
 });
