@@ -1803,7 +1803,8 @@ test("0.1.4: headline names the CIK; form_counts cover all matched before limit;
   assert.equal(total, 7); // form_counts span ALL matched filings, not the truncated view
   assert.deepEqual(out.form_counts, { 144: 4, "8-K": 2, "10-Q": 1 });
   assert.match(out.answer, /By form: 4 Form 144, 2 Form 8-K and 1 Form 10-Q\./);
-  assert.match(out.answer, /Insider Heavy Inc\. \(INH, CIK 0001555001\) has 7 SEC EDGAR filings for the period '2026' \(filing-date window 2026-01-01 to 2026-12-31\)\./);
+  assert.equal(out.key_report_count, 3);
+  assert.match(out.answer, /Insider Heavy Inc\. \(INH, CIK 0001555001\) has 7 SEC EDGAR filings, including 3 key reports \(1 10-Q, 2 8-K\) for the period '2026' \(filing-date window 2026-01-01 to 2026-12-31\)\./);
 });
 
 test("0.1.4: By form sentence suppressed under 2 filings or a single form", async (t) => {
@@ -1924,7 +1925,8 @@ test("0.1.5: Caterpillar-shaped mixed-form window — lead, worded breakdown, ke
   t.after(restore);
   const out = await lookupFilings("CIK 0000018230", "Q3 2024");
   assert.equal(out.filing_count, 22);
-  assert.match(out.answer, /^CATERPILLAR INC \(CAT, CIK 0000018230\) has 22 SEC EDGAR filings for the period 'Q3 2024' \(filing-date window 2024-07-01 to 2024-09-30\)\./);
+  assert.equal(out.key_report_count, 3);
+  assert.match(out.answer, /^CATERPILLAR INC \(CAT, CIK 0000018230\) has 22 SEC EDGAR filings, including 3 key reports \(1 10-Q, 2 8-K\) for the period 'Q3 2024' \(filing-date window 2024-07-01 to 2024-09-30\)\./);
   assert.match(out.answer, /By form: 16 Form 4, 3 Form 144, 2 Form 8-K and 1 Form 10-Q\./);
   assert.match(out.answer, /Key reports in the window: 10-Q filed 2024-08-07 \(period 2024-06-30\); 8-K filed 2024-09-04 \(period 2024-08-29\)\./);
   assert.deepEqual(out.key_reports, [

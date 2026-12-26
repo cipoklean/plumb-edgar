@@ -2116,6 +2116,18 @@ export async function lookupFilings(entityRaw, periodRaw, { limit = 50, deadline
   const windowPhrase = `(${basisHuman} ${windowNote})`;
   const leadForm = forms.length ? ` of form ${forms.join(", ")}` : "";
 
+  // The node reads only the first few hundred characters. On a broad filing
+  // query, state both the total and the key-report subset in the lead: a
+  // reference that counts only 10-K/10-Q/8-K still finds its number there.
+  const HEADLINE_REPORT_FORMS = ["10-K", "10-Q", "8-K", "20-F", "40-F", "6-K"];
+  const keyReportCounts = HEADLINE_REPORT_FORMS
+    .map((form) => [form, matched.filter((f) => formMatches(f.form, form)).length])
+    .filter(([, n]) => n > 0);
+  const keyReportCount = keyReportCounts.reduce((total, [, n]) => total + n, 0);
+  const keyReportClause = count >= 5 && forms.length === 0 && periodBasis !== "latest" && keyReportCount > 0
+    ? `, including ${keyReportCount} key report${keyReportCount === 1 ? "" : "s"} (${keyReportCounts.map(([form, n]) => `${n} ${form}`).join(", ")})`
+    : "";
+
   const head = (() => {
     if (count === 0) {
       return `${entityLabel} has no SEC EDGAR filings${leadForm} for ${askedLabel} ${windowPhrase}.`;
@@ -2123,7 +2135,7 @@ export async function lookupFilings(entityRaw, periodRaw, { limit = 50, deadline
     if (periodBasis === "latest") {
       return `The newest SEC EDGAR filing of ${entityLabel}${forms.length ? ` among form(s) ${forms.join(", ")}` : ""} is a Form ${newest.form} filed ${newest.filingDate} (accession ${newest.accessionNumber}).`;
     }
-    return `${entityLabel} has ${count} SEC EDGAR filing${count === 1 ? "" : "s"}${leadForm} for ${askedLabel} ${windowPhrase}.`;
+    return `${entityLabel} has ${count} SEC EDGAR filing${count === 1 ? "" : "s"}${keyReportClause}${leadForm} for ${askedLabel} ${windowPhrase}.`;
   })();
 
   const newestIsSentence = periodBasis !== "latest" && count > 0
@@ -2164,7 +2176,7 @@ export async function lookupFilings(entityRaw, periodRaw, { limit = 50, deadline
 
   // 0.1.5 — key reports: the newest matched filing of each priority form, so
   // the headline report types land inside the node's reading window.
-  const KEY_REPORT_FORMS = ["10-K", "10-Q", "8-K", "20-F", "40-F", "6-K", "DEF 14A", "S-1"];
+  const KEY_REPORT_FORMS = [...HEADLINE_REPORT_FORMS, "DEF 14A", "S-1"];
   let keyReports = [];
   if (forms.length === 0 && periodBasis !== "latest" && formEntries.length >= 2) {
     for (const wf of KEY_REPORT_FORMS) {
@@ -2237,6 +2249,7 @@ export async function lookupFilings(entityRaw, periodRaw, { limit = 50, deadline
     urls,
     filing_details: filingDetails,
     form_counts: formCounts,
+    key_report_count: keyReportCount,
     key_reports: keyReports,
     latest_by_form: latestByForm,
     returned_count: filings.length,
