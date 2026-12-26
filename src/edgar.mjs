@@ -123,7 +123,9 @@ async function fetchOnce(url, deadlineAt) {
       signal: ctrl.signal,
       headers: { accept: "application/json", "user-agent": SEC_UA },
     });
-    if (res.status === 429 || res.status === 503) {
+    // efts returns transient 500s under load; treat every 5xx like 429/503
+    // so fetchJson's bounded backoff gets a second and third attempt.
+    if (res.status === 429 || res.status >= 500) {
       const err = new Error(`HTTP ${res.status} from ${url}`);
       err.retryable = true;
       err.retryAfterMs = Number(res.headers.get("retry-after")) * 1000 || null;

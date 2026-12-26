@@ -460,6 +460,7 @@ function stubFetch(routes) {
     for (const [needle, payload] of Object.entries(routes)) {
       if (u.includes(needle)) {
         if (payload instanceof Error) throw payload;
+        if (typeof payload === "function") return payload(url);
         if (payload && payload.__status) {
           return new Response(payload.body ?? "err", { status: payload.__status });
         }
@@ -762,7 +763,7 @@ test("lookupFilings latest basis: single newest filing, trailing-12m count discl
   const recent = col([
     { acc: "0001403161-26-000172", fd: "2026-12-10", form: "8-K" },
     { acc: "0001403161-26-000100", fd: "2026-06-01", form: "8-K" },
-    { acc: "0001403161-25-000090", fd: "2025-12-20", form: "8-K" },
+    { acc: "0001403161-26-000090", fd: "2026-01-05", form: "8-K" },
   ]);
   const sub = submissionsFixture({ cik: 1403161, cikName: "Visa Inc.", tickers: ["V"], recent, files: [] });
   const restore = stubFetch({ "submissions/CIK0001403161.json": sub });
@@ -1002,6 +1003,29 @@ test("full-text mention upstream failure is an unavailable error", async (t) => 
     assert.equal(e.status, "unavailable");
     return true;
   });
+});
+
+test("entity search retries one transient 500 and then resolves", async (t) => {
+  let calls = 0;
+  const restore = stubFetch({
+    ...tickersRoute(),
+    "keysTyped=Retry%20Co": () => {
+      calls++;
+      if (calls === 1) return new Response("boom", { status: 500 });
+      return new Response(JSON.stringify(entitySearchPayload([[12345, "RETRY CO"]])), { status: 200 });
+    },
+    "submissions/CIK0000012345.json": submissionsFixture({
+      cik: 12345,
+      cikName: "RETRY CO",
+      recent: col([{ acc: "0000012345-25-000001", fd: "2025-06-01", form: "10-K" }]),
+      files: [],
+    }),
+  });
+  t.after(restore);
+  const out = await lookupFilings("Retry Co", "2025");
+  assert.equal(out.filing_count, 1);
+  assert.equal(out.cik, "0000012345");
+  assert.ok(calls >= 2, `calls ${calls}`);
 });
 
 test("full-text malformed payloads fail unavailable, never a silent zero", async (t) => {
